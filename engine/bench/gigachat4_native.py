@@ -19,13 +19,13 @@ MONITOR = ['nvidia-smi', '-i', '0', '--query-gpu=timestamp,memory.used',
 TIMING_NOTES = {
     'native_prefill': 'prompt_s spans prompt evaluations, excluding model load, optional warmup and first token selection.',
     'native_decode': 'decode_s starts just before first token selection and ends after the final selection '
-                     'and token ID formatting. decode_tok_s counts the N−1 backend evaluations; the first '
-                     'of N output IDs comes from prompt logits.',
+                     'and token ID formatting. decode_tok_s counts the N−1 emitted tokens after prompt logits, '
+                     'including all drafting, verification and commit time when MTP is enabled.',
     'reference_prefill': 'llama.cpp /completion prompt_ms spans server prompt processing start through '
                          'the first sampled token. first_text_s includes request and streaming overhead '
                          'and is not used in the throughput comparison.',
     'reference_decode': 'llama.cpp /completion predicted_ms spans the first to final sampled tokens; '
-                        'predicted_per_second counts N−1 decode steps, not N emitted tokens.',
+                        'predicted_per_second counts the N−1 tokens after the first sample.',
     'throughput': 'Rates are paired by archived seed and use each engine’s reported timing boundaries. '
                   'Native starts a fresh process per seed and can warm up on an untimed prompt prefix, then '
                   'resets inference state before measurement. The reference warmed up on a separate request; '
@@ -61,12 +61,12 @@ def read_native(stdout, stderr, prompt_n, output_n):
     prompt_s, decode_s = float(fields['prompt_s']), float(fields['decode_s'])
     if not (isfinite(prompt_s) and prompt_s > 0 and isfinite(decode_s) and decode_s >= 0):
         raise ValueError(f'{stderr}: invalid elapsed times')
-    memory = {key: float(value) for line in log if line.startswith(('weights_gpu_mib=', 'graph_gpu_mib='))
-              for key, value in (field.split('=', 1) for field in line.split())}
+    details = {key: float(value) for line in log if line.startswith(('weights_gpu_mib=', 'graph_gpu_mib=', 'mtp_draft_generated='))
+               for key, value in (field.split('=', 1) for field in line.split())}
     return {'prompt_tokens': prompt_n, 'prompt_s': prompt_s, 'prompt_tok_s': rate(fields['prompt_tok_s']),
-            'decode_tokens': output_n, 'decode_evaluations': output_n - 1, 'decode_s': decode_s,
+            'decode_tokens': output_n, 'decode_tokens_after_prompt': output_n - 1, 'decode_s': decode_s,
             'decode_tok_s': rate(fields['decode_tok_s']) if output_n > 1 else None, 'generated_ids': generated,
-            **memory}
+            **details}
 
 
 def peak_vram(path):
@@ -153,6 +153,8 @@ def run_variant(args, source):
         base_command += ['--expert-cache-mib', str(args.expert_cache_mib)]
     if args.warmup is not None:
         base_command += ['--warmup', str(args.warmup)]
+    if args.mtp:
+        base_command += ['--mtp', str(args.mtp)]
 
     root = args.output / source.name
     root.mkdir()
@@ -167,7 +169,7 @@ def run_variant(args, source):
         'context': context, 'native_settings': {'batch': batch, 'threads': threads, 'reserve_mib': reserve,
                                                'kv': kv, 'kv_rotation': args.kv_rotation,
                                                'expert_cache_mib_override': args.expert_cache_mib,
-                                               'warmup_tokens_override': args.warmup},
+                                               'warmup_tokens_override': args.warmup, 'mtp': args.mtp},
         'reference_settings': {'logical_batch': archive_int(server, '-b'), 'physical_batch': batch,
                                'threads': threads, 'fit_target_mib': archived_reserve, 'kv': archive['cache_requested'],
                                'mtp': archive.get('mtp', 0)},
@@ -195,6 +197,7 @@ def main():
     parser.add_argument('--reserve-mib', type=int, help='override the archived headroom target')
     parser.add_argument('--expert-cache-mib', type=int, help='override the native binary’s expert cache budget')
     parser.add_argument('--warmup', type=int, metavar='N', help='warm the native runner on N untimed prompt tokens')
+    parser.add_argument('--mtp', type=int, choices=range(8), default=0, help='native NextN draft depth')
     parser.add_argument('--repeats', type=int, help='replay only the first N archived requests per variant')
     parser.add_argument('--model', type=Path, help='relocated copy of the same archived GGUF (checked by byte size)')
     args = parser.parse_args()

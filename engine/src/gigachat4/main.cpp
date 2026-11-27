@@ -749,7 +749,8 @@ int run(int argc, char ** argv) {
     const double prompt_s = elapsed(start) - dump_s;
     start = Clock::now();
     int generated = 0;
-    size_t offered = 0, accepted = 0;
+    size_t offered = 0, accepted = 0, rounds = 0;
+    double propose_s = 0, verify_s = 0, commit_s = 0;
     auto emit = [&](Token id) {
         if (generated++) std::cout << ',';
         std::cout << id;
@@ -768,7 +769,10 @@ int run(int argc, char ** argv) {
             }
             window[0] = anchor;
             const auto tokens_to_verify = std::span(window).first(n + 1);
+            auto phase = Clock::now();
             engine.propose(anchor, tokens_to_verify.subspan(1));
+            propose_s += elapsed(phase);
+            phase = Clock::now();
             offered += n;
             const auto rows = engine.evaluate(tokens_to_verify, true, true, true);
             size_t keep = 1;
@@ -778,7 +782,11 @@ int run(int argc, char ** argv) {
                 emit(anchor);
                 ++keep;
             }
+            verify_s += elapsed(phase);
+            phase = Clock::now();
             engine.commit(tokens_to_verify.first(keep));
+            commit_s += elapsed(phase);
+            ++rounds;
             accepted += keep - 1;
             emit(anchor);
         }
@@ -792,7 +800,11 @@ int run(int argc, char ** argv) {
     std::cerr << '\n';
     std::cerr << "graph_gpu_mib=" << engine.workspace_mib() << '\n';
     engine.log_expert_bank();
-    if (options.mtp) std::cerr << "mtp_draft_generated=" << offered << " mtp_draft_accepted=" << accepted << '\n';
+    if (options.mtp) {
+        std::cerr << "mtp_draft_generated=" << offered << " mtp_draft_accepted=" << accepted
+                  << " mtp_rounds=" << rounds << " mtp_propose_s=" << propose_s
+                  << " mtp_verify_s=" << verify_s << " mtp_commit_s=" << commit_s << '\n';
+    }
     return 0;
 }
 

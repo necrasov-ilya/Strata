@@ -214,7 +214,11 @@ Use `--dflash2 /path/to/dflash_draft/model.safetensors` with the [official GigaC
 
 Use `--dflash2-type q8_0` to load the large draft projections at Q8_0 without modifying the checkpoint. Target weights and cache precision are unchanged.
 
+`--dflash2-depth N` (1–7, default 7) limits how many proposed rows the target verifies per round. The draft still runs its trained eight-row block.
+
 In the first paired 16K replay, Q8_0 reduced draft weights from 1,206 to 702 MiB. Mixed20 went from **1382 prefill / 70.5 decode** with BF16 to **2012 / 109.2 tok/s** with Q8_0 and kept all experts on CUDA. On a separate 4K Calibrated18.7 run with the same target placement, the Q8_0 draft preserved the prompt logits and all 32 emitted token IDs.
+
+Across all three matched 16K prompts with 256 MiB of target headroom, Q8_0 DFlash2 measured **2004 prefill / 105.2 decode** at depth 3 and **1404 / 73.3 tok/s** at depth 7. The depth-7 run offloaded routed experts. Neither beat the default runner's 108.4 decode tok/s on this set; 0/3 and 1/3 complete greedy outputs matched the archived target-only runs, respectively.
 
 For a new weight quantization, run `python3 engine/bench/gigachat4_quant_gate.py run LLAMA_SERVER GSM8K_TEST_JSONL OFFICIAL_Q4_K_M CANDIDATE OUTPUT --exclude PRIOR_SAMPLE_JSON`. It saves every answer and checks the one-sided 95% upper bound on paired accuracy loss against a two-percentage-point margin. Add `--reuse-reference PREVIOUS_OUTPUT` to reuse the same completed official baseline for another candidate.
 

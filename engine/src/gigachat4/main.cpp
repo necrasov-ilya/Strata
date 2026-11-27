@@ -66,11 +66,12 @@ struct Options {
     int checkpoint_every = 0;
     int warmup = 0;
     int mtp = 0;
+    int dflash_limit = 0;
     bool dflash_q8 = false;
     KvMode kv = KvMode::f16;
     KvRotation rotation = KvRotation::off;
 
-    int draft_depth() const { return dflash2.empty() ? mtp : 7; }
+    int draft_depth() const { return dflash2.empty() ? mtp : (dflash_limit ? dflash_limit : 7); }
 };
 
 Options parse(int argc, char ** argv) {
@@ -101,7 +102,12 @@ Options parse(int argc, char ** argv) {
         else if (option == "--warmup") options.warmup = number();
         else if (option == "--mtp") options.mtp = number();
         else if (option == "--dflash2") options.dflash2 = value;
-        else if (option == "--dflash2-type") {
+        else if (option == "--dflash2-depth") {
+            options.dflash_limit = number();
+            if (options.dflash_limit < 1 || options.dflash_limit > 7) {
+                throw std::runtime_error("--dflash2-depth must be between 1 and 7");
+            }
+        } else if (option == "--dflash2-type") {
             if (value == "q8_0") options.dflash_q8 = true;
             else if (value == "bf16") options.dflash_q8 = false;
             else throw std::runtime_error("--dflash2-type must be bf16 or q8_0");
@@ -128,7 +134,9 @@ Options parse(int argc, char ** argv) {
         throw std::runtime_error("--checkpoint-every requires --dump-logits and a multiple of --batch");
     }
     if (options.mtp && !options.dflash2.empty()) throw std::runtime_error("select either --mtp or --dflash2");
-    if (options.dflash_q8 && options.dflash2.empty()) throw std::runtime_error("--dflash2-type q8_0 requires --dflash2");
+    if ((options.dflash_q8 || options.dflash_limit) && options.dflash2.empty()) {
+        throw std::runtime_error("draft precision and depth require --dflash2");
+    }
     if (options.draft_depth() && (options.draft_depth() > 7 || options.batch <= options.draft_depth() ||
                                   options.kv != KvMode::f16 || options.expert_cache_mib)) {
         throw std::runtime_error("speculative decoding requires 1–7 drafts, a larger batch, FP16 and no expert bank");
@@ -824,7 +832,7 @@ int run(int argc, char ** argv) {
         std::cout << "strata-gigachat4 --model FILE --tokens PROMPT.i32 [--context N] [--batch N] [--gpu N]\n"
                      "                 [--threads N] [--reserve-mib N] [--expert-cache-mib N] [--warmup N]\n"
                      "                 [--length N] [--generate N] [--mtp N | --dflash2 MODEL.safetensors]\n"
-                     "                 [--dflash2-type bf16|q8_0]\n"
+                     "                 [--dflash2-type bf16|q8_0] [--dflash2-depth N]\n"
                      "                 [--kv f16|q8_0|q4_0] [--kv-rotation off|index|all]\n"
                      "                 [--dump-logits FILE | --dump-logits PREFIX --checkpoint-every N]\n";
         return 0;

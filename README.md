@@ -229,6 +229,10 @@ In the first paired 16K replay, Q8_0 reduced draft weights from 1,206 to 702 MiB
 
 Across all three matched 16K prompts with 256 MiB of target headroom, Q8_0 DFlash2 measured **2004 prefill / 105.2 decode** at depth 3 and **1404 / 73.3 tok/s** at depth 7. The depth-7 run offloaded routed experts. Neither beat the default runner's 108.4 decode tok/s on this set; 0/3 and 1/3 complete greedy outputs matched the archived target-only runs, respectively.
 
+The optional [SM86 expert-reuse patch](engine/bench/gigachat4-sm86-experts.patch) groups four verifier rows by expert for the Mixed20 Q4_K gate/up and Q3_K or Q4_K down projections. Apply it like the indexer patch and rebuild `ggml-cuda`. Each row keeps its original route slot and accumulation order.
+
+With Q8_0 DFlash2 depth 3 on three paired 16K prompts, the patch raised median decode from **94.2 to 111.3 tok/s** and reduced median verify time from **19.71 to 18.28 ms per round**. The 257 MiB of target weights offloaded to RAM did not change. All 384 generated IDs and three final prompt logit rows matched their DFlash2 controls bit-for-bit.
+
 For a new weight quantization, run `python3 engine/bench/gigachat4_quant_gate.py run LLAMA_SERVER GSM8K_TEST_JSONL OFFICIAL_Q4_K_M CANDIDATE OUTPUT --exclude PRIOR_SAMPLE_JSON`. It saves every answer and checks the one-sided 95% upper bound on paired accuracy loss against a two-percentage-point margin. Add `--reuse-reference PREVIOUS_OUTPUT` to reuse the same completed official baseline for another candidate.
 
 ### GigaChat4 on one RTX 3090

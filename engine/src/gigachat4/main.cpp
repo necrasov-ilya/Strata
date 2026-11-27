@@ -10,6 +10,7 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -43,6 +44,9 @@ int64_t round_kv(int64_t length) {
     return (length + align - 1) / align * align;
 }
 
+enum class KvMode { f16, q8_0, q4_0 };
+enum class KvRotation { off, index, all };
+
 struct Options {
     std::string model, tokens, logits;
     int context = 4096;
@@ -52,6 +56,9 @@ struct Options {
     int reserve_mib = 1024;
     int generate = 128;
     int length = 0;
+    int checkpoint_every = 0;
+    KvMode kv = KvMode::f16;
+    KvRotation rotation = KvRotation::off;
 };
 
 Options parse(int argc, char ** argv) {
@@ -77,11 +84,28 @@ Options parse(int argc, char ** argv) {
         else if (option == "--reserve-mib") options.reserve_mib = number();
         else if (option == "--length") options.length = number();
         else if (option == "--generate") options.generate = number();
-        else throw std::runtime_error("unknown option " + std::string(option));
+        else if (option == "--checkpoint-every") options.checkpoint_every = number();
+        else if (option == "--kv") {
+            if (value == "f16") options.kv = KvMode::f16;
+            else if (value == "q8_0") options.kv = KvMode::q8_0;
+            else if (value == "q4_0") options.kv = KvMode::q4_0;
+            else throw std::runtime_error("--kv must be f16, q8_0 or q4_0");
+        } else if (option == "--kv-rotation") {
+            if (value == "off") options.rotation = KvRotation::off;
+            else if (value == "index") options.rotation = KvRotation::index;
+            else if (value == "all") options.rotation = KvRotation::all;
+            else throw std::runtime_error("--kv-rotation must be off, index or all");
+        } else throw std::runtime_error("unknown option " + std::string(option));
     }
     if (options.model.empty() || options.tokens.empty() || !options.context || !options.batch || !options.threads ||
         options.batch > options.context || options.batch > 512 || options.device >= ggml_backend_cuda_get_device_count()) {
         throw std::runtime_error("require a model, token input, positive context/batch/threads, batch <= 512, and a CUDA device");
+    }
+    if (options.kv == KvMode::f16 && options.rotation != KvRotation::off) {
+        throw std::runtime_error("--kv-rotation requires a quantized cache");
+    }
+    if (options.checkpoint_every && (options.logits.empty() || options.checkpoint_every % options.batch)) {
+        throw std::runtime_error("--checkpoint-every requires --dump-logits and a multiple of --batch");
     }
     return options;
 }
@@ -113,7 +137,7 @@ public:
         : model_(model), geometry_(model.geometry()), capacity_(round_kv(opts.context)),
           gpu_(ggml_backend_cuda_init(opts.device), ggml_backend_free),
           cpu_(ggml_backend_cpu_init(), ggml_backend_free),
-          state_ctx_(context(model.layers().size() * 2)),
+          state_ctx_(context(model.layers().size() * 2 + 2)),
           gpu_ctx_(context(model.tensors().size())),
           cpu_ctx_(context(model.tensors().size())),
           graph_ctx_(context(graph_nodes, ggml_graph_overhead_custom(graph_nodes, false))),
@@ -202,12 +226,42 @@ private:
         graph_shape_ = shape;
     }
 
+    static void upload_hadamard(ggml_tensor * matrix) {
+        if (!matrix) return;
+        const auto n = static_cast<unsigned>(matrix->ne[0]);
+        const float unit = 1.0f / std::sqrt(static_cast<float>(n));
+        std::vector<float> weights(n * n);
+        for (unsigned row = 0; row < n; ++row) {
+            for (unsigned col = 0; col < n; ++col) {
+                weights[row * n + col] = (std::popcount(row & col) & 1) ? -unit : unit;
+            }
+        }
+        ggml_backend_tensor_set(matrix, weights.data(), 0, ggml_nbytes(matrix));
+    }
+
     void load_weights(const Options & opts) {
         size_t free = 0, total = 0;
         ggml_backend_cuda_get_device_memory(opts.device, &free, &total);
         const auto & g = geometry_;
         auto * state_ctx = state_ctx_.get();
         uint64_t persistent = 0;
+        const ggml_type key_type = opts.kv == KvMode::f16 ? GGML_TYPE_F16 :
+                                   opts.kv == KvMode::q4_0 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+        const ggml_type index_type = key_type;
+        if (g.key_length % ggml_blck_size(key_type) || g.kv_lora_rank % ggml_blck_size(key_type) ||
+            g.indexer_key_length % ggml_blck_size(index_type)) {
+            throw std::runtime_error("cache dimensions are not whole quantization blocks");
+        }
+        const bool rotate_keys = opts.rotation == KvRotation::all;
+        const bool rotate_index = opts.rotation != KvRotation::off && g.indexer_key_length;
+        if ((rotate_keys && (g.key_length % 64 || g.kv_lora_rank % 64)) ||
+            (rotate_index && g.indexer_key_length % 128)) {
+            throw std::runtime_error("cache dimensions do not support Hadamard rotation");
+        }
+        auto * kv_rotation = rotate_keys ? ggml_new_tensor_2d(state_ctx, GGML_TYPE_F32, 64, 64) : nullptr;
+        auto * index_rotation = rotate_index ? ggml_new_tensor_2d(state_ctx, GGML_TYPE_F32, 128, 128) : nullptr;
+        if (kv_rotation) persistent += ggml_nbytes(kv_rotation);
+        if (index_rotation) persistent += ggml_nbytes(index_rotation);
         for (size_t i = 0; i < state_.size(); ++i) {
             auto & s = state_[i];
             const auto & layer = model_.layers()[i];
@@ -217,10 +271,12 @@ private:
                 s.recurrence = ggml_new_tensor_3d(state_ctx, GGML_TYPE_F32, g.ssm_state_size, g.ssm_state_size, g.ssm_time_step_rank);
                 persistent += ggml_nbytes(s.conv) + ggml_nbytes(s.recurrence);
             } else {
-                s.mla.kv = ggml_new_tensor_2d(state_ctx, GGML_TYPE_F16, g.key_length, capacity_);
+                s.mla.kv = ggml_new_tensor_2d(state_ctx, key_type, g.key_length, capacity_);
+                s.mla.kv_rotation = kv_rotation;
                 persistent += ggml_nbytes(s.mla.kv);
                 if (layer.indexer) {
-                    s.mla.index = ggml_new_tensor_2d(state_ctx, GGML_TYPE_F16, g.indexer_key_length, capacity_);
+                    s.mla.index = ggml_new_tensor_2d(state_ctx, index_type, g.indexer_key_length, capacity_);
+                    s.mla.index_rotation = index_rotation;
                     persistent += ggml_nbytes(s.mla.index);
                 }
             }
@@ -277,6 +333,8 @@ private:
         gpu_weights_.reset(ggml_backend_alloc_ctx_tensors(gpu_ctx_.get(), gpu_.get()));
         if (!gpu_state_ || !gpu_weights_) throw std::runtime_error("could not allocate GPU weights and state");
         ggml_backend_buffer_clear(gpu_state_.get(), 0);
+        upload_hadamard(kv_rotation);
+        upload_hadamard(index_rotation);
         ggml_backend_buffer_set_usage(gpu_weights_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         for (size_t i = 0; i < tensors.size(); ++i) {
             if (descriptors[i]) {
@@ -365,7 +423,8 @@ int run(int argc, char ** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << "strata-gigachat4 --model FILE --tokens PROMPT.i32 [--context N] [--batch N] [--gpu N]\n"
                      "                 [--threads N] [--reserve-mib N] [--length N] [--generate N]\n"
-                     "                 [--dump-logits LAST_PROMPT_ROW.f32]\n";
+                     "                 [--kv f16|q8_0|q4_0] [--kv-rotation off|index|all]\n"
+                     "                 [--dump-logits FILE | --dump-logits PREFIX --checkpoint-every N]\n";
         return 0;
     }
     const auto options = parse(argc, argv);
@@ -377,16 +436,24 @@ int run(int argc, char ** argv) {
     auto start = Clock::now();
     const std::span<const Token> prompt(tokens);
     std::span<const float> logits;
-    for (size_t offset = 0; offset < prompt.size(); offset += options.batch) {
-        logits = engine.evaluate(prompt.subspan(offset, std::min<size_t>(options.batch, prompt.size() - offset)));
-    }
-    const double prompt_s = elapsed(start);
-    if (!options.logits.empty()) {
-        std::ofstream out(options.logits, std::ios::binary | std::ios::trunc);
-        if (!out.write(reinterpret_cast<const char *>(logits.data()), logits.size_bytes())) {
-            throw std::runtime_error("could not write full prompt logits");
+    double dump_s = 0;
+    for (size_t offset = 0; offset < prompt.size();) {
+        const auto count = std::min<size_t>(options.batch, prompt.size() - offset);
+        logits = engine.evaluate(prompt.subspan(offset, count));
+        offset += count;
+        const bool final = offset == prompt.size();
+        if (options.logits.empty() || (!final && (!options.checkpoint_every || offset % options.checkpoint_every))) {
+            continue;
         }
+        const auto dump_start = Clock::now();
+        const auto path = options.checkpoint_every ? options.logits + '-' + std::to_string(offset) + ".f32" : options.logits;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out.write(reinterpret_cast<const char *>(logits.data()), logits.size_bytes())) {
+            throw std::runtime_error("could not write logits to " + path);
+        }
+        dump_s += elapsed(dump_start);
     }
+    const double prompt_s = elapsed(start) - dump_s;
     start = Clock::now();
     for (int i = 0; i < options.generate; ++i) {
         const auto next = static_cast<Token>(std::max_element(logits.begin(), logits.end()) - logits.begin());

@@ -58,8 +58,10 @@ struct MlaWeights {
 };
 
 struct MlaState {
-    ggml_tensor * kv = nullptr;    // F16 [n_kv_lora + n_rot, capacity]; V aliases the leading n_kv_lora entries
-    ggml_tensor * index = nullptr; // F16 [indexer_head_size, capacity]; required only on DSA layers
+    ggml_tensor * kv = nullptr;     // [n_kv_lora + n_rot, capacity]; V aliases the latent prefix
+    ggml_tensor * index = nullptr;  // [indexer_head_size, capacity], required only on DSA layers
+    ggml_tensor * kv_rotation = nullptr;
+    ggml_tensor * index_rotation = nullptr;
 };
 
 // Appends a single sequence to rows [start, start + batch) and returns [n_embd, batch].

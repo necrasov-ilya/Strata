@@ -178,7 +178,9 @@ engine/build/gigachat4/strata-gigachat4 --model model.gguf --tokens prompt-205.i
   --context 16384 --generate 128
 ```
 
-The target reads one little-endian int32 token stream and writes comma-separated greedy output token IDs. `--dump-logits` saves the full final prompt row. It uses FP16 compressed MLA and index caches and preserves the checkpoint's weight formats.
+The target reads one little-endian int32 token stream and writes comma-separated greedy output token IDs. It preserves the checkpoint's weight formats. The default cache is FP16; `--kv q8_0` and `--kv q4_0` quantize the shared MLA latent and DSA index. `--kv-rotation index` applies a Hadamard transform to DSA queries/keys; `all` also rotates the MLA cache basis. These are opt-in, not RotorQuant.
+
+On this checkpoint, shared Q8 costs 5,984 bytes per token across the eight MLA layers, excluding recurrent state. Independent Q8 K and Q4 V needs another 2,304 bytes per token because MLA normally aliases V into K. The RTX 3090 experiment used an explicit attention path to read the real Q4 V; it took more memory and delivered 93.7 vs 96.1 decode tok/s on the same 2,304-token prompt (32-token microbatch, one run). The split cache is not exposed by the runner.
 
 The single-stream CUDA runner reuses the scheduled graph inside each 256-row cache tile. The sparse indexer and mask still select the checkpoint's original causal top-k; no attention window is substituted.
 
@@ -193,6 +195,8 @@ engine/build/gigachat4/strata-gigachat4 --model model.gguf --tokens prompt-205.i
   --context 4096 --length 2304 --generate 0 --dump-logits native-2304.f32
 engine/bench/gigachat4_parity.py ref-2304.f32 native-2304.f32 --max-kl 0.0001
 ```
+
+With `--dump-logits PREFIX --checkpoint-every N`, the runner also saves `PREFIX-<prompt_tokens>.f32` at each interval and at the final token. `N` must be a multiple of `--batch`. Use the same checkpoints and token IDs for both engines.
 
 <a id="guides"></a>
 <a id="how-fast-is-it"></a>

@@ -37,35 +37,46 @@ float kq_scale(const MlaConfig & c) {
     return mscale * mscale / std::sqrt(static_cast<float>(c.n_qk_nope + c.n_rot));
 }
 
+ggml_tensor * rotate(ggml_context * ctx, ggml_tensor * x, ggml_tensor * matrix) {
+    if (!matrix) return x;
+    const int64_t n = matrix->ne[0];
+    const auto rows = ggml_nelements(x) / n;
+    auto * groups = ggml_is_contiguous(x) ? ggml_reshape_2d(ctx, x, n, rows) : ggml_cont_2d(ctx, x, n, rows);
+    auto * rotated = ggml_mul_mat(ctx, matrix, groups);
+    ggml_mul_mat_set_hint(rotated, GGML_HINT_SRC0_IS_HADAMARD);
+    return ggml_reshape_4d(ctx, rotated, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
+}
+
 bool is_cache(const ggml_tensor * cache, std::int64_t width) {
-    return cache && cache->type == GGML_TYPE_F16 && cache->ne[0] == width &&
+    return cache && cache->ne[0] == width &&
            ggml_is_matrix(cache) && ggml_is_contiguous(cache);
 }
 
 void append_cache(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * cache,
                   ggml_tensor * src, ggml_tensor * positions) {
     const auto width = cache->ne[0];
-    auto * rows = ggml_reshape_2d(ctx, src, width, ggml_nelements(src) / width);
+    auto * rows = ggml_view_2d(ctx, src, width, src->ne[2], src->nb[2], 0);
     ggml_build_forward_expand(graph, ggml_set_rows(ctx, cache, rows, positions));
 }
 
 ggml_tensor * select_mask(ggml_context * ctx, const MlaConfig & c, const MlaWeights & w,
-                          ggml_tensor * cur, ggml_tensor * qr, ggml_tensor * index,
+                          const MlaState & state, ggml_tensor * cur, ggml_tensor * qr,
                           ggml_tensor * positions, ggml_tensor * mask) {
     const auto batch = cur->ne[1];
     auto * q = ggml_mul_mat(ctx, w.indexer_attn_q_b, qr);
     q = ggml_reshape_3d(ctx, q, c.indexer_head_size, c.indexer_n_head, batch);
     q = rope(ctx, c, q, positions, nullptr, GGML_ROPE_TYPE_NEOX);
+    q = rotate(ctx, q, state.index_rotation);
 
     auto * weights = ggml_mul_mat(ctx, w.indexer_proj, cur);
     weights = ggml_scale(ctx, weights, 1.0f / std::sqrt(static_cast<float>(c.indexer_head_size * c.indexer_n_head)));
 
     // Padding and future keys have -inf scores. Keeping the tile width fixed lets
     // the same graph append at a new position without changing any tensor extents.
-    auto * k = ggml_view_3d(ctx, index, c.indexer_head_size, 1, mask->ne[0], index->nb[1], index->nb[1], 0);
+    auto * k = ggml_view_3d(ctx, state.index, c.indexer_head_size, 1, mask->ne[0],
+                          state.index->nb[1], state.index->nb[1], 0);
     auto * scores = ggml_lightning_indexer(ctx, q, k, weights, mask);
-    auto * top_k = ggml_top_k(ctx, scores, c.indexer_top_k);
-    return ggml_top_k_mask(ctx, mask, top_k, nullptr, nullptr, nullptr);
+    return ggml_top_k_mask(ctx, mask, ggml_top_k(ctx, scores, c.indexer_top_k), nullptr, nullptr, nullptr);
 }
 
 } // namespace
@@ -113,6 +124,8 @@ ggml_tensor * build_mla(ggml_context * ctx, ggml_cgraph * graph, const MlaConfig
     kv_latent = gated_norm(ctx, kv_latent, w.attn_kv_a_norm, w.attn_kv_a_norm_gate_up, w.attn_kv_a_norm_gate_down, c.rms_eps);
     kv_latent = ggml_scale(ctx, kv_latent, std::sqrt(static_cast<float>(c.n_embd) / static_cast<float>(c.n_kv_lora)));
     auto * k_cur = ggml_concat(ctx, ggml_reshape_3d(ctx, kv_latent, c.n_kv_lora, 1, batch), k_pe, 0);
+    q_cur = rotate(ctx, q_cur, state.kv_rotation);
+    k_cur = rotate(ctx, k_cur, state.kv_rotation);
 
     // cache read views do not depend on the writes in ggml, so expand the writes first.
     append_cache(ctx, graph, state.kv, k_cur, positions);
@@ -123,31 +136,29 @@ ggml_tensor * build_mla(ggml_context * ctx, ggml_cgraph * graph, const MlaConfig
         auto * ik = ggml_mul_mat(ctx, w.indexer_attn_k, cur);
         ik = ggml_mul(ctx, ggml_rms_norm(ctx, ik, 1e-6f), w.indexer_k_norm);
         ik = ggml_reshape_3d(ctx, ik, c.indexer_head_size, 1, batch);
-        // The indexer rotates only its first n_rot elements, using the NeoX pairing
-        // convention and no learned MLA frequency factors. F16 keys need no Hadamard rotation.
+        // The checkpoint's NeoX RoPE precedes any optional cache-basis rotation.
         ik = rope(ctx, c, ik, positions, nullptr, GGML_ROPE_TYPE_NEOX);
-        append_cache(ctx, graph, state.index, ik, positions);
+        append_cache(ctx, graph, state.index, rotate(ctx, ik, state.index_rotation), positions);
     }
 
     if (mask->type != GGML_TYPE_F16) {
         mask = ggml_cast(ctx, mask, GGML_TYPE_F16);
     }
     const bool sparse = has_index && active > c.indexer_top_k;
-    if (sparse) {
-        mask = select_mask(ctx, c, w, cur, qr, state.index, positions, mask);
-    }
+    if (sparse) mask = select_mask(ctx, c, w, state, cur, qr, positions, mask);
 
     auto * k = ggml_view_2d(ctx, state.kv, kv_width, padded, state.kv->nb[1], 0);
+    // The 576/512 CUDA flash kernel reads V from the latent prefix of K.
     auto * v = ggml_view_2d(ctx, k, c.n_kv_lora, padded, k->nb[1], 0);
     auto * out = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q_cur, 0, 2, 1, 3), k, v, mask,
                                      kq_scale(c), 0.0f, 0.0f);
     ggml_prec_set_acc(out, GGML_PREC_F32);
-    if (sparse) {
-        ggml_flash_attn_ext_set_n_kv_max(out, c.indexer_top_k);
-    }
+    if (sparse) ggml_flash_attn_ext_set_n_kv_max(out, c.indexer_top_k);
+    // The same normalized Hadamard transform is its own inverse.
+    out = rotate(ctx, out, state.kv_rotation);
 
-    // Flash returns [kv_lora, head, batch]; batch the value up-projection per head,
-    // then flatten the heads before the output gate and projection.
+    // Attention returns [kv_lora, head, batch]; apply the value up-projection
+    // per head, then flatten before the output gate.
     out = ggml_mul_mat(ctx, w.wv_b, ggml_permute(ctx, out, 0, 2, 1, 3));
     out = ggml_cont_2d(ctx, ggml_permute(ctx, out, 0, 2, 1, 3), c.n_v * c.n_head, batch);
     auto * gate = ggml_sigmoid(ctx, project(ctx, w.wqkv_gate, cur, w.wqkv_gate_s));

@@ -1,0 +1,22 @@
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -550,6 +550,19 @@
+     const int device = ggml_cuda_get_device();
+     const int cc     = ggml_cuda_info().devices[device].cc;
+ 
++    if (cc == 860 && n_embd == 128 && n_head == 64 && n_batch >= 128 && k->type == GGML_TYPE_F16) {
++        // Four 16-key MMA tiles keep all four warps busy without changing a score's accumulation.
++        constexpr int keys = 64;
++        constexpr int warps = 4;
++        const dim3 block(32, warps);
++        const dim3 grid((n_kv + keys - 1) / keys, n_batch, n_stream);
++        lightning_indexer_kernel_mma<warps, keys, 128, 64, GGML_TYPE_F16><<<grid, block, 0, ctx.stream()>>>(
++            q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
++            nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3,
++            nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
++        return;
++    }
++
+     if (n_embd == 128 && n_head == 64) {
+         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+             constexpr int K_VECS_PER_BLOCK = 32;

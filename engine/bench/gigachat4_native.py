@@ -61,7 +61,8 @@ def read_native(stdout, stderr, prompt_n, output_n):
     prompt_s, decode_s = float(fields['prompt_s']), float(fields['decode_s'])
     if not (isfinite(prompt_s) and prompt_s > 0 and isfinite(decode_s) and decode_s >= 0):
         raise ValueError(f'{stderr}: invalid elapsed times')
-    details = {key: float(value) for line in log if line.startswith(('weights_gpu_mib=', 'graph_gpu_mib=', 'mtp_draft_generated='))
+    details = {key: float(value) for line in log
+               if line.startswith(('weights_gpu_mib=', 'graph_gpu_mib=', 'mtp_draft_generated=', 'dflash2_draft_generated='))
                for key, value in (field.split('=', 1) for field in line.split())}
     return {'prompt_tokens': prompt_n, 'prompt_s': prompt_s, 'prompt_tok_s': rate(fields['prompt_tok_s']),
             'decode_tokens': output_n, 'decode_tokens_after_prompt': output_n - 1, 'decode_s': decode_s,
@@ -130,9 +131,9 @@ def run_variant(args, source):
         if args.repeats > len(requests):
             raise ValueError(f'{archive_path}: only {len(requests)} archived repeats')
         requests = requests[:args.repeats]
-    model = (args.model or Path(archive['model'])).resolve()
+    model = (args.candidate_model or args.model or Path(archive['model'])).resolve()
     model_bytes = model.stat().st_size
-    if model_bytes != archive['model_bytes']:
+    if args.candidate_model is None and model_bytes != archive['model_bytes']:
         raise ValueError(f'{model}: size {model_bytes} differs from archived model size {archive["model_bytes"]}')
 
     server = archive['command']
@@ -155,6 +156,8 @@ def run_variant(args, source):
         base_command += ['--warmup', str(args.warmup)]
     if args.mtp:
         base_command += ['--mtp', str(args.mtp)]
+    if args.dflash2:
+        base_command += ['--dflash2', str(args.dflash2.resolve())]
 
     root = args.output / source.name
     root.mkdir()
@@ -166,10 +169,12 @@ def run_variant(args, source):
         'reference_metrics': {'source': str(archive_path), 'copy': 'reference-metrics.json',
                               'sha256': sha256(raw_archive).hexdigest()},
         'model': str(model), 'model_bytes': model_bytes, 'model_path_override': args.model is not None,
+        'candidate_model': args.candidate_model is not None, 'reference_model': archive['model'],
         'context': context, 'native_settings': {'batch': batch, 'threads': threads, 'reserve_mib': reserve,
                                                'kv': kv, 'kv_rotation': args.kv_rotation,
                                                'expert_cache_mib_override': args.expert_cache_mib,
-                                               'warmup_tokens_override': args.warmup, 'mtp': args.mtp},
+                                               'warmup_tokens_override': args.warmup, 'mtp': args.mtp,
+                                               'dflash2': str(args.dflash2.resolve()) if args.dflash2 else None},
         'reference_settings': {'logical_batch': archive_int(server, '-b'), 'physical_batch': batch,
                                'threads': threads, 'fit_target_mib': archived_reserve, 'kv': archive['cache_requested'],
                                'mtp': archive.get('mtp', 0)},
@@ -197,9 +202,13 @@ def main():
     parser.add_argument('--reserve-mib', type=int, help='override the archived headroom target')
     parser.add_argument('--expert-cache-mib', type=int, help='override the native binary’s expert cache budget')
     parser.add_argument('--warmup', type=int, metavar='N', help='warm the native runner on N untimed prompt tokens')
-    parser.add_argument('--mtp', type=int, choices=range(8), default=0, help='native NextN draft depth')
+    spec = parser.add_mutually_exclusive_group()
+    spec.add_argument('--mtp', type=int, choices=range(8), default=0, help='native NextN draft depth')
+    spec.add_argument('--dflash2', type=Path, help='official GigaChat4 DFlash2 safetensors')
     parser.add_argument('--repeats', type=int, help='replay only the first N archived requests per variant')
-    parser.add_argument('--model', type=Path, help='relocated copy of the same archived GGUF (checked by byte size)')
+    models = parser.add_mutually_exclusive_group()
+    models.add_argument('--model', type=Path, help='relocated copy of the same archived GGUF (checked by byte size)')
+    models.add_argument('--candidate-model', type=Path, help='explicitly compare a different GGUF on the same prompt IDs')
     args = parser.parse_args()
     if args.repeats is not None and args.repeats < 1:
         parser.error('--repeats must be positive')

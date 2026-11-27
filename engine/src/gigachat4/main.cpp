@@ -1,3 +1,6 @@
+#include "dflash_graph.hpp"
+#include "dflash_selector.hpp"
+#include "dflash_weights.hpp"
 #include "expert_bank.hpp"
 #include "mtp.hpp"
 #include "trunk.hpp"
@@ -51,7 +54,7 @@ enum class KvMode { f16, q8_0, q4_0 };
 enum class KvRotation { off, index, all };
 
 struct Options {
-    std::string model, tokens, logits;
+    std::string model, tokens, logits, dflash2;
     int context = 4096;
     int batch = 256;
     int threads = 12;
@@ -65,6 +68,8 @@ struct Options {
     int mtp = 0;
     KvMode kv = KvMode::f16;
     KvRotation rotation = KvRotation::off;
+
+    int draft_depth() const { return dflash2.empty() ? mtp : 7; }
 };
 
 Options parse(int argc, char ** argv) {
@@ -94,6 +99,7 @@ Options parse(int argc, char ** argv) {
         else if (option == "--checkpoint-every") options.checkpoint_every = number();
         else if (option == "--warmup") options.warmup = number();
         else if (option == "--mtp") options.mtp = number();
+        else if (option == "--dflash2") options.dflash2 = value;
         else if (option == "--kv") {
             if (value == "f16") options.kv = KvMode::f16;
             else if (value == "q8_0") options.kv = KvMode::q8_0;
@@ -116,9 +122,10 @@ Options parse(int argc, char ** argv) {
     if (options.checkpoint_every && (options.logits.empty() || options.checkpoint_every % options.batch)) {
         throw std::runtime_error("--checkpoint-every requires --dump-logits and a multiple of --batch");
     }
-    if (options.mtp && (options.mtp > 7 || options.batch <= options.mtp ||
-                        options.kv != KvMode::f16 || options.expert_cache_mib)) {
-        throw std::runtime_error("--mtp requires 1–7 drafts, a larger batch, FP16 and no expert bank");
+    if (options.mtp && !options.dflash2.empty()) throw std::runtime_error("select either --mtp or --dflash2");
+    if (options.draft_depth() && (options.draft_depth() > 7 || options.batch <= options.draft_depth() ||
+                                  options.kv != KvMode::f16 || options.expert_cache_mib)) {
+        throw std::runtime_error("speculative decoding requires 1–7 drafts, a larger batch, FP16 and no expert bank");
     }
     return options;
 }
@@ -189,7 +196,7 @@ struct CausalInputs {
         ggml_set_output(mask);
     }
 
-    void set(std::span<const Token> tokens, int64_t start, bool extend_mask, bool attention = true) {
+    void set(std::span<const Token> tokens, int64_t start, bool extend_mask, bool attention = true, bool causal = true) {
         ggml_backend_tensor_set(ids, tokens.data(), 0, tokens.size_bytes());
         const auto count = tokens.size();
         if (extend_mask) {
@@ -199,7 +206,7 @@ struct CausalInputs {
             const auto width = size_t(mask->ne[0]);
             cells.resize(width * count);
             for (size_t row = 0; row < count; ++row) {
-                const auto active = size_t(start) + row + 1;
+                const auto active = size_t(start) + (causal ? row + 1 : count);
                 auto * base = cells.data() + row * width;
                 std::fill_n(base, active, 0);
                 std::fill_n(base + active, width - active, 0xfc00); // FP16 negative infinity
@@ -328,24 +335,126 @@ private:
     int64_t mask_end_ = -1;
 };
 
+class DflashDecoder {
+public:
+    static constexpr int block = 8;
+
+    DflashDecoder(ggml_backend_t gpu, ggml_backend_t cpu, const Geometry & g, const DflashWeights & weights,
+                  std::array<MlaState, 5> state, ggml_tensor * embedding, ggml_tensor * output)
+        : gpu_(gpu), geometry_(g), weights_(weights), state_(state), embedding_(embedding), output_(output),
+          observe_(gpu, cpu), propose_(gpu, cpu) {}
+
+    void observe(size_t count, int64_t start, const ggml_tensor * taps) {
+        if (count != observe_rows_) {
+            auto * ctx = observe_.rebuild();
+            input_taps_ = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, geometry_.embedding_length * state_.size(), count);
+            observe_pos_ = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, count);
+            for (auto * input : {input_taps_, observe_pos_}) {
+                ggml_set_input(input);
+                ggml_backend_sched_set_tensor_backend(observe_.sched.get(), input, gpu_);
+            }
+            build_dflash_observe(ctx, observe_.graph, geometry_, weights_, state_, input_taps_, observe_pos_);
+            observe_.allocate();
+            observe_rows_ = count;
+        }
+        positions_.resize(count);
+        for (size_t i = 0; i < count; ++i) positions_[i] = static_cast<Token>(start + i);
+        ggml_backend_tensor_set(observe_pos_, positions_.data(), 0, count * sizeof(Token));
+        copy_cuda(gpu_, input_taps_, 0, taps, 0, ggml_nbytes(input_taps_));
+        observe_.run();
+    }
+
+    void propose(Token anchor, int64_t start, std::span<Token> drafts) {
+        const auto width = round_kv(start + block);
+        if (width != proposal_width_) {
+            auto * ctx = propose_.rebuild();
+            proposal_inputs_.build(ctx, propose_.sched.get(), gpu_, block, width);
+            auto * embedding = ggml_get_rows(ctx, embedding_, proposal_inputs_.ids);
+            auto * hidden = build_dflash_block(ctx, propose_.graph, geometry_, weights_, state_, embedding,
+                                               proposal_inputs_.pos, start, proposal_inputs_.mask);
+            auto * first = ggml_view_1d(ctx, proposal_inputs_.ids, 1, 0);
+            picks_ = build_dflash_selector(ctx, propose_.graph, weights_, output_, geometry_.final_logit_softcapping,
+                                           hidden, first);
+            propose_.allocate();
+            proposal_width_ = width;
+        }
+        std::array<Token, block> ids;
+        ids.fill(128016);
+        ids[0] = anchor;
+        proposal_inputs_.set(ids, start, false, true, false);
+        propose_.run();
+        ggml_backend_tensor_get(picks_, drafts.data(), 0, drafts.size_bytes());
+    }
+
+private:
+    struct Stage {
+        static constexpr size_t nodes = 4096;
+        Context ctx;
+        Scheduler sched;
+        ggml_cgraph * graph = nullptr;
+
+        Stage(ggml_backend_t gpu, ggml_backend_t cpu)
+            : ctx(context(nodes, ggml_graph_overhead_custom(nodes, false))), sched(nullptr, ggml_backend_sched_free) {
+            ggml_backend_t backends[]{gpu, cpu};
+            sched.reset(ggml_backend_sched_new(backends, nullptr, 2, nodes, false, false));
+            if (!ctx || !sched) throw std::runtime_error("could not initialize DFlash2 scheduler");
+        }
+
+        ggml_context * rebuild() {
+            ggml_backend_sched_reset(sched.get());
+            ggml_reset(ctx.get());
+            graph = ggml_new_graph_custom(ctx.get(), nodes, false);
+            return ctx.get();
+        }
+
+        void allocate() const {
+            if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) throw std::runtime_error("could not allocate DFlash2 graph");
+        }
+
+        void run() const {
+            if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("DFlash2 graph failed");
+            }
+        }
+    };
+
+    ggml_backend_t gpu_;
+    const Geometry & geometry_;
+    const DflashWeights & weights_;
+    std::array<MlaState, 5> state_;
+    ggml_tensor * embedding_;
+    ggml_tensor * output_;
+    Stage observe_, propose_;
+    CausalInputs proposal_inputs_;
+    std::vector<Token> positions_;
+    size_t observe_rows_ = 0;
+    int64_t proposal_width_ = 0;
+    ggml_tensor * input_taps_ = nullptr;
+    ggml_tensor * observe_pos_ = nullptr;
+    ggml_tensor * picks_ = nullptr;
+};
+
 class Engine {
 public:
     Engine(const Model & model, const Options & opts)
         : model_(model), geometry_(model.geometry()), capacity_(round_kv(opts.context)),
           gpu_(ggml_backend_cuda_init(opts.device), ggml_backend_free),
           cpu_(ggml_backend_cpu_init(), ggml_backend_free),
-          state_ctx_(context(model.layers().size() * 2 + 6)),
+          state_ctx_(context(model.layers().size() * 2 + 7)),
           gpu_ctx_(context(model.tensors().size() + model.nextn_tensors().size())),
           cpu_ctx_(context(model.tensors().size() + model.nextn_tensors().size())),
           graph_ctx_(context(graph_nodes, ggml_graph_overhead_custom(graph_nodes, false))),
           gpu_weights_(nullptr, ggml_backend_buffer_free), gpu_state_(nullptr, ggml_backend_buffer_free),
           scheduler_(nullptr, ggml_backend_sched_free),
-          blocks_(model.layers().size()), state_(blocks_.size()), trace_(opts.mtp ? blocks_.size() : 0),
-          logits_(size_t(geometry_.vocab_size) * (opts.mtp + 1)), max_batch_(opts.batch) {
+          blocks_(model.layers().size()), state_(blocks_.size()), trace_(opts.draft_depth() ? blocks_.size() : 0),
+          logits_(size_t(geometry_.vocab_size) * (opts.draft_depth() + 1)), max_batch_(opts.batch) {
         if (!gpu_ || !cpu_ || !state_ctx_ || !gpu_ctx_ || !cpu_ctx_ || !graph_ctx_) {
             throw std::runtime_error("could not initialize ggml");
         }
         ggml_backend_cpu_set_n_threads(cpu_.get(), opts.threads);
+        if (!opts.dflash2.empty()) {
+            dflash_model_ = std::make_unique<DflashModel>(opts.dflash2, geometry_, gpu_.get());
+        }
         load_weights(opts);
         ggml_backend_t backends[]{gpu_.get(), cpu_.get()};
         scheduler_.reset(ggml_backend_sched_new(backends, nullptr, 2, graph_nodes, false, false));
@@ -367,7 +476,7 @@ public:
                                     bool verify = false) {
         const int64_t count = tokens.size();
         const int64_t kv_used = round_kv(position_ + count);
-        if (!count || kv_used > capacity_ || count > max_batch_ || verify_rows_ || (verify && (!draft_ || count < 2))) {
+        if (!count || kv_used > capacity_ || count > max_batch_ || verify_rows_ || (verify && (!can_propose() || count < 2))) {
             throw std::runtime_error("batch exceeds allocated context");
         }
         const bool sparse = geometry_.indexer_top_k && position_ + count > geometry_.indexer_top_k;
@@ -383,20 +492,25 @@ public:
         if (verify) {
             verify_rows_ = count;
         } else {
-            if (draft_) draft_->observe(tokens, position_, output_.hidden);
+            observe_draft(tokens);
             position_ += count;
         }
         return std::span<const float>(logits_).first(n_logits);
     }
 
+    bool can_propose() const {
+        return draft_ || (dflash_ && position_ + DflashDecoder::block <= capacity_);
+    }
+
     void propose(Token anchor, std::span<Token> drafts) {
-        GGML_ASSERT(draft_ && !verify_rows_);
-        draft_->propose(anchor, position_, drafts);
+        GGML_ASSERT(can_propose() && !verify_rows_);
+        if (draft_) draft_->propose(anchor, position_, drafts);
+        else dflash_->propose(anchor, position_, drafts);
     }
 
     void commit(std::span<const Token> accepted) {
         const auto keep = int64_t(accepted.size());
-        GGML_ASSERT(draft_ && keep > 0 && keep <= verify_rows_);
+        GGML_ASSERT((draft_ || dflash_) && keep > 0 && keep <= verify_rows_);
         const auto out_stride = ggml_row_size(GGML_TYPE_F32, geometry_.ssm_inner_size);
         for (size_t i = 0; i < state_.size(); ++i) {
             const auto & s = state_[i];
@@ -409,7 +523,7 @@ public:
                       verify_rows_ * out_stride + (verify_rows_ - keep) * state_bytes, state_bytes);
             copy_cuda(gpu_.get(), s.conv, 0, t.convolution, (keep - 1) * conv_bytes, conv_bytes);
         }
-        draft_->observe(accepted, position_, output_.hidden);
+        observe_draft(accepted);
         position_ += keep;
         verify_rows_ = 0;
     }
@@ -423,6 +537,11 @@ public:
     }
 
 private:
+    void observe_draft(std::span<const Token> tokens) {
+        if (draft_) draft_->observe(tokens, position_, output_.hidden);
+        if (dflash_) dflash_->observe(tokens.size(), position_, output_.draft_taps);
+    }
+
     struct GraphShape {
         int64_t batch;
         int64_t kv_used;
@@ -446,7 +565,7 @@ private:
             ggml_set_output(last);
         }
         output_ = build_trunk(ctx, graph_, geometry_, model_.layers(), trunk_, state_, inputs_.ids,
-                             inputs_.pos, position_, inputs_.mask, last, shape.want_logits, draft_ != nullptr,
+                             inputs_.pos, position_, inputs_.mask, last, shape.want_logits, draft_ != nullptr, dflash_ != nullptr,
                              shape.verify ? std::span<GdnTrace>(trace_) : std::span<GdnTrace>(),
                              shape.cached_experts ? expert_bank_.get() : nullptr, sched);
         if (shape.verify) {
@@ -533,13 +652,22 @@ private:
             chain = ggml_new_tensor_1d(state_ctx, GGML_TYPE_F32, g.embedding_length);
             persistent += ggml_nbytes(draft_state.kv) + ggml_nbytes(pending) + ggml_nbytes(chain);
         }
+        std::array<MlaState, 5> dflash_state{};
+        if (dflash_model_) {
+            for (auto & layer : dflash_state) {
+                layer.kv = ggml_new_tensor_2d(state_ctx, GGML_TYPE_F16, g.key_length, capacity_);
+                persistent += ggml_nbytes(layer.kv);
+            }
+        }
         // DSA materializes one score and one mask per query/key pair. Allow
         // additional room for grouped matmuls, radix top-k and CUDA workspaces.
         const uint64_t dsa = g.indexer_top_k && capacity_ > g.indexer_top_k
                            ? uint64_t(opts.batch) * capacity_ * (sizeof(float) + sizeof(ggml_fp16_t)) : 0;
         // The mixed-precision flash kernel expands the shared K/V latent once.
         const uint64_t expanded_k = opts.kv == KvMode::f16 ? 0 : capacity_ * g.key_length * sizeof(ggml_fp16_t);
-        const uint64_t draft_scratch = opts.mtp ? 64 * MiB + dsa + uint64_t(opts.mtp + 1) * recurrent_state : 0;
+        const uint64_t draft_scratch = opts.draft_depth() ?
+            64 * MiB + (opts.mtp ? dsa : 6ull * g.embedding_length * opts.batch * sizeof(float)) +
+                uint64_t(opts.draft_depth() + 1) * recurrent_state : 0;
         const uint64_t scratch = 256 * MiB + dsa + expanded_k + draft_scratch;
         const uint64_t reserve = uint64_t(opts.reserve_mib) * MiB + scratch + persistent;
         if (reserve >= free) throw std::runtime_error("insufficient VRAM for cache, workspace and requested headroom");
@@ -616,11 +744,16 @@ private:
             draft_ = std::make_unique<MtpDecoder>(gpu_.get(), cpu_.get(), g, layer,
                                                  bind_mtp_weights(g, layer, trunk_, named), draft_state, pending, chain);
         }
+        if (dflash_model_) {
+            dflash_ = std::make_unique<DflashDecoder>(gpu_.get(), cpu_.get(), g, dflash_model_->weights(),
+                                                      dflash_state, trunk_.embedding, trunk_.output);
+        }
         if (opts.expert_cache_mib) {
             const auto cache_budget = std::min(budget - gpu_weights, uint64_t(opts.expert_cache_mib) * MiB);
             expert_bank_ = std::make_unique<ExpertBank>(gpu_.get(), blocks_, model_.layers(), g.expert_count, cache_budget);
         }
-        std::cerr << "weights_gpu_mib=" << double(gpu_weights) / MiB << " weights_host_mib=" << double(host_weights) / MiB
+        const auto dflash_bytes = dflash_model_ ? dflash_model_->bytes() : 0;
+        std::cerr << "weights_gpu_mib=" << double(gpu_weights + dflash_bytes) / MiB << " weights_host_mib=" << double(host_weights) / MiB
                   << " state_mib=" << double(persistent) / MiB << " reserved_workspace_mib=" << double(scratch) / MiB << '\n';
     }
 
@@ -685,6 +818,8 @@ private:
     std::vector<Buffer> cpu_buffers_;
     std::unique_ptr<ExpertBank> expert_bank_;
     std::unique_ptr<MtpDecoder> draft_;
+    std::unique_ptr<DflashModel> dflash_model_;
+    std::unique_ptr<DflashDecoder> dflash_;
     Scheduler scheduler_;
     std::vector<BlockWeights> blocks_;
     std::vector<BlockState> state_;
@@ -704,7 +839,7 @@ int run(int argc, char ** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << "strata-gigachat4 --model FILE --tokens PROMPT.i32 [--context N] [--batch N] [--gpu N]\n"
                      "                 [--threads N] [--reserve-mib N] [--expert-cache-mib N] [--warmup N]\n"
-                     "                 [--length N] [--generate N] [--mtp N]\n"
+                     "                 [--length N] [--generate N] [--mtp N | --dflash2 MODEL.safetensors]\n"
                      "                 [--kv f16|q8_0|q4_0] [--kv-rotation off|index|all]\n"
                      "                 [--dump-logits FILE | --dump-logits PREFIX --checkpoint-every N]\n";
         return 0;
@@ -761,7 +896,7 @@ int run(int argc, char ** argv) {
         std::array<Token, 8> window{};
         const size_t vocab = model.geometry().vocab_size;
         while (generated < options.generate) {
-            const auto n = std::min(options.mtp, options.generate - generated - 1);
+            const auto n = engine.can_propose() ? std::min(options.draft_depth(), options.generate - generated - 1) : 0;
             if (!n) {
                 anchor = greedy(engine.evaluate(std::span<const Token>(&anchor, 1), true, true));
                 emit(anchor);
@@ -800,10 +935,11 @@ int run(int argc, char ** argv) {
     std::cerr << '\n';
     std::cerr << "graph_gpu_mib=" << engine.workspace_mib() << '\n';
     engine.log_expert_bank();
-    if (options.mtp) {
-        std::cerr << "mtp_draft_generated=" << offered << " mtp_draft_accepted=" << accepted
-                  << " mtp_rounds=" << rounds << " mtp_propose_s=" << propose_s
-                  << " mtp_verify_s=" << verify_s << " mtp_commit_s=" << commit_s << '\n';
+    if (options.draft_depth()) {
+        const std::string_view label = options.mtp ? "mtp" : "dflash2";
+        std::cerr << label << "_draft_generated=" << offered << ' ' << label << "_draft_accepted=" << accepted
+                  << ' ' << label << "_rounds=" << rounds << ' ' << label << "_propose_s=" << propose_s
+                  << ' ' << label << "_verify_s=" << verify_s << ' ' << label << "_commit_s=" << commit_s << '\n';
     }
     return 0;
 }

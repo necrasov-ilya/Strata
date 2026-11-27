@@ -725,7 +725,8 @@ if(STRATA_GIGACHAT4_GGML OR STRATA_GIGACHAT4_GGML_LIBS)
   endif()
   add_executable(strata-gigachat4 src/gigachat4/main.cpp src/gigachat4/model.cpp
                                 src/gigachat4/trunk.cpp src/gigachat4/mla.cpp src/gigachat4/expert_bank.cpp
-                                src/gigachat4/mtp.cpp)
+                                src/gigachat4/mtp.cpp src/gigachat4/dflash_weights.cpp
+                                src/gigachat4/dflash_graph.cpp src/gigachat4/dflash_selector.cpp)
   target_include_directories(strata-gigachat4 PRIVATE include "${STRATA_GIGACHAT4_GGML}/include")
   foreach(_library IN ITEMS ggml-base ggml-cpu ggml-cuda)
     set(_shared "${STRATA_GIGACHAT4_GGML_LIBS}/lib${_library}.so")

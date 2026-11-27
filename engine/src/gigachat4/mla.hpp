@@ -64,6 +64,12 @@ struct MlaState {
     ggml_tensor * index_rotation = nullptr;
 };
 
+// Materialize compressed MLA keys (with the aliased value prefix) without
+// computing queries, sparse indexing, or an attention output.
+void append_mla_context(ggml_context * ctx, ggml_cgraph * graph, const MlaConfig & config,
+                        const MlaWeights & weights, const MlaState & state, ggml_tensor * hidden,
+                        ggml_tensor * positions);
+
 // Appends a single sequence to rows [start, start + batch) and returns [n_embd, batch].
 // `positions` is I32 [batch] with the physical append rows. `mask` is contiguous F16 or F32 [padded_context, batch],
 // with padded_context = round_up(start + batch, mla_flash_kv_alignment), and -inf for

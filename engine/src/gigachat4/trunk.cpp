@@ -149,8 +149,17 @@ ggml_tensor * recurrent(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * x
 TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry & g,
     std::span<const Layer> layers, const TrunkWeights & weights, std::span<const BlockState> state,
     ggml_tensor * tokens, ggml_tensor * positions, int64_t start, ggml_tensor * mask, ggml_tensor * out_row,
-    bool want_logits, bool want_hidden, std::span<GdnTrace> trace, ExpertBank * expert_bank, ggml_backend_sched * sched) {
+    bool want_logits, bool want_hidden, bool want_taps, std::span<GdnTrace> trace,
+    ExpertBank * expert_bank, ggml_backend_sched * sched) {
     auto * x = ggml_get_rows(ctx, weights.embedding, tokens);
+    ggml_tensor * taps = nullptr;
+    const auto retain_taps = [&]() {
+        if (taps) {
+            ggml_set_output(taps);
+            ggml_build_forward_expand(graph, taps);
+        }
+        return taps;
+    };
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto & l = layers[i];
         const auto & w = weights.blocks[i];
@@ -164,7 +173,7 @@ TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry 
         }
         if (!want_logits && !want_hidden && i + 1 == layers.size()) {
             // No later layer consumes this output; only its recurrent/MLA writes are needed.
-            return {};
+            return {nullptr, nullptr, retain_taps()};
         }
         if (out_row && !want_hidden && i + 1 == layers.size()) {
             // State writes for the entire batch have already been attached to the graph.
@@ -178,6 +187,9 @@ TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry 
             ff = ggml_add(ctx, routed_ffn(ctx, graph, input, g, l, w.routed, expert_bank, sched, i), ff);
         }
         x = ggml_add(ctx, x, build_gated_norm(ctx, ff, w.ffn_post, g.rms_norm_epsilon));
+        if (want_taps && (i == 1 || i == 8 || i == 15 || i == 22 || i == 29)) {
+            taps = taps ? ggml_concat(ctx, taps, x, 0) : x;
+        }
     }
     auto * norm = build_gated_norm(ctx, x, weights.output_norm, g.rms_norm_epsilon);
     if (want_hidden) {
@@ -191,7 +203,7 @@ TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry 
         ggml_set_output(output);
         ggml_build_forward_expand(graph, output);
     }
-    return {output, want_hidden ? norm : nullptr};
+    return {output, want_hidden ? norm : nullptr, retain_taps()};
 }
 
 } // namespace strata::gigachat4

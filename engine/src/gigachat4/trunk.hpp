@@ -70,6 +70,7 @@ struct GdnTrace {
 struct TrunkResult {
     ggml_tensor * logits = nullptr;
     ggml_tensor * hidden = nullptr;
+    ggml_tensor * draft_taps = nullptr; // concatenated post-layer residual rows, only for DFlash2
 };
 
 ggml_tensor * build_gated_norm(ggml_context * ctx, ggml_tensor * x, const GatedNormWeights & w, float eps);
@@ -82,6 +83,7 @@ MlaConfig make_mla_config(const Geometry & geometry, const Layer & layer);
 TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry & geometry,
     std::span<const Layer> layers, const TrunkWeights & weights, std::span<const BlockState> state,
     ggml_tensor * tokens, ggml_tensor * positions, int64_t start, ggml_tensor * mask, ggml_tensor * out_row,
-    bool want_logits, bool want_hidden, std::span<GdnTrace> trace, ExpertBank * expert_bank, ggml_backend_sched * sched);
+    bool want_logits, bool want_hidden, bool want_taps, std::span<GdnTrace> trace,
+    ExpertBank * expert_bank, ggml_backend_sched * sched);
 
 } // namespace strata::gigachat4

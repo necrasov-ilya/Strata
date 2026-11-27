@@ -210,6 +210,8 @@ The native runner and the reference benchmark both accept `--mtp N` for the bund
 
 Add `--mtp N` to the native replay harness to include proposed/accepted token counts and wall time broken down into draft, verification, and accepted-state commit.
 
+Use `--dflash2 /path/to/dflash_draft/model.safetensors` with the [official GigaChat4-37B draft](https://huggingface.co/ai-sage/GigaChat4-37B-A4B/tree/main/dflash_draft). The native runner and replay harness use the same flag. DFlash2 is opt-in, requires FP16 caches and cannot be combined with `--mtp`.
+
 For a new weight quantization, run `python3 engine/bench/gigachat4_quant_gate.py run LLAMA_SERVER GSM8K_TEST_JSONL OFFICIAL_Q4_K_M CANDIDATE OUTPUT --exclude PRIOR_SAMPLE_JSON`. It saves every answer and checks the one-sided 95% upper bound on paired accuracy loss against a two-percentage-point margin. Add `--reuse-reference PREVIOUS_OUTPUT` to reuse the same completed official baseline for another candidate.
 
 ### GigaChat4 on one RTX 3090
@@ -234,6 +236,8 @@ The short FP16 parity checkpoints (256 and 2,304 tokens) matched bit-for-bit whe
 Bundled MTP-3 in llama.cpp raised 4K retrieval decode from 103.6 to 162.3 tok/s with all 128 IDs identical. At 16K it delivered 116.4 decode and 1599 prefill tok/s (medians), with one of three complete continuations identical to non-speculative llama.cpp.
 
 Native MTP-3 on the same 4K retrieval prompt measured 2455 prefill and 147.6 decode tok/s against 2574 and 100.2 with MTP off. Both returned the same answer (including the first EOS); 69 of 128 forced output IDs matched before the first divergence.
+
+On the same 4K retrieval fixture, BF16 DFlash2 measured **1617 prefill / 170.0 decode tok/s** versus **2627 / 101.2** without a draft. Both returned all three codes. With the draft, 560 MiB of target weights moved to the CPU. On the first archived 16K prompt, BF16 DFlash2 measured **1388 / 63.5** and accepted 74 of 349 proposed tokens.
 
 <a id="guides"></a>
 <a id="how-fast-is-it"></a>

@@ -81,6 +81,21 @@ ggml_tensor * select_mask(ggml_context * ctx, const MlaConfig & c, const MlaWeig
 
 } // namespace
 
+void append_mla_context(ggml_context * ctx, ggml_cgraph * graph, const MlaConfig & c,
+                        const MlaWeights & w, const MlaState & state, ggml_tensor * hidden,
+                        ggml_tensor * positions) {
+    const auto batch = hidden->ne[1];
+    auto * kv = ggml_mul_mat(ctx, w.wkv_a_mqa, hidden);
+    auto * kv_latent = ggml_view_2d(ctx, kv, c.n_kv_lora, batch, kv->nb[1], 0);
+    auto * k_pe = ggml_view_3d(ctx, kv, c.n_rot, 1, batch, kv->nb[1], kv->nb[1],
+                              ggml_row_size(kv->type, c.n_kv_lora));
+    k_pe = rope(ctx, c, k_pe, positions, w.rope_factors, GGML_ROPE_TYPE_NORMAL);
+    kv_latent = gated_norm(ctx, kv_latent, w.attn_kv_a_norm, w.attn_kv_a_norm_gate_up, w.attn_kv_a_norm_gate_down, c.rms_eps);
+    kv_latent = ggml_scale(ctx, kv_latent, std::sqrt(static_cast<float>(c.n_embd) / static_cast<float>(c.n_kv_lora)));
+    auto * k_cur = ggml_concat(ctx, ggml_reshape_3d(ctx, kv_latent, c.n_kv_lora, 1, batch), k_pe, 0);
+    append_cache(ctx, graph, state.kv, rotate(ctx, k_cur, state.kv_rotation), positions);
+}
+
 ggml_tensor * build_mla(ggml_context * ctx, ggml_cgraph * graph, const MlaConfig & c,
                         const MlaWeights & w, const MlaState & state, ggml_tensor * cur,
                         ggml_tensor * positions, std::int64_t start, ggml_tensor * mask) {
@@ -116,19 +131,9 @@ ggml_tensor * build_mla(ggml_context * ctx, ggml_cgraph * graph, const MlaConfig
     q_nope = ggml_mul_mat(ctx, w.wk_b, ggml_permute(ctx, q_nope, 0, 2, 1, 3));
     auto * q_cur = ggml_concat(ctx, ggml_permute(ctx, q_nope, 0, 2, 1, 3), q_pe, 0);
 
-    auto * kv = ggml_mul_mat(ctx, w.wkv_a_mqa, cur);
-    auto * kv_latent = ggml_view_2d(ctx, kv, c.n_kv_lora, batch, kv->nb[1], 0);
-    auto * k_pe = ggml_view_3d(ctx, kv, c.n_rot, 1, batch, kv->nb[1], kv->nb[1],
-                              ggml_row_size(kv->type, c.n_kv_lora));
-    k_pe = rope(ctx, c, k_pe, positions, w.rope_factors, GGML_ROPE_TYPE_NORMAL);
-    kv_latent = gated_norm(ctx, kv_latent, w.attn_kv_a_norm, w.attn_kv_a_norm_gate_up, w.attn_kv_a_norm_gate_down, c.rms_eps);
-    kv_latent = ggml_scale(ctx, kv_latent, std::sqrt(static_cast<float>(c.n_embd) / static_cast<float>(c.n_kv_lora)));
-    auto * k_cur = ggml_concat(ctx, ggml_reshape_3d(ctx, kv_latent, c.n_kv_lora, 1, batch), k_pe, 0);
+    // Cache read views do not depend on the writes in ggml, so expand the writes first.
     q_cur = rotate(ctx, q_cur, state.kv_rotation);
-    k_cur = rotate(ctx, k_cur, state.kv_rotation);
-
-    // cache read views do not depend on the writes in ggml, so expand the writes first.
-    append_cache(ctx, graph, state.kv, k_cur, positions);
+    append_mla_context(ctx, graph, c, w, state, cur, positions);
     const bool has_index = w.indexer_attn_q_b != nullptr;
     if (has_index) {
         GGML_ASSERT(c.indexer_top_k > 0 && c.indexer_head_size >= c.n_rot && c.indexer_n_head > 0);

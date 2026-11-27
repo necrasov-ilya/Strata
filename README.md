@@ -234,12 +234,15 @@ Mixed20 GGUF, FP16 cache, 256-token microbatches, 1 GiB target headroom. Three p
 
 At 64K Strata offloaded 560 MiB of routed weights. Moving just one expert projection back to CUDA did not improve same-seed prefill (1211 → 1213 tok/s) and reduced decode (98.7 → 89.1); that placement was dropped.
 
-The short FP16 parity checkpoints (256 and 2,304 tokens) matched bit-for-bit when all experts used CUDA. The 16K–64K runs did not produce identical complete greedy continuations across engines. On the separate Russian retrieval fixture, Strata recovered all three codes at both 128K and 256K:
+The short FP16 parity checkpoints (256 and 2,304 tokens) matched bit-for-bit when all experts used CUDA. The 16K–64K runs did not produce identical complete greedy continuations across engines. On the separate Russian retrieval fixture, Strata recovered all three codes at 128K, 256K, and 512K:
 
 | Context | Prompt tokens | Prefill time | Prefill (tok/s) | Decode (tok/s) | Peak VRAM (GiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 128K | 130,560 | 173 s | 754 | 75.6 | 22.29 |
 | 256K | 261,632 | 677 s | 386 | 53.3 | 22.54 |
+| 512K | 523,776 | 2500 s | 209.5 | 36.4 | — |
+
+The 512K run used Strata `404dd3d`, Mixed20, FP16 cache, 256-token microbatches, 1 GiB target headroom and 64 generated tokens. It offloaded 5,949 MiB of weights to RAM. No whole-device VRAM peak was recorded.
 
 Bundled MTP-3 in llama.cpp raised 4K retrieval decode from 103.6 to 162.3 tok/s with all 128 IDs identical. At 16K it delivered 116.4 decode and 1599 prefill tok/s (medians), with one of three complete continuations identical to non-speculative llama.cpp.
 

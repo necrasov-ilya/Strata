@@ -51,8 +51,8 @@ def rate(value):
 
 def read_native(stdout, stderr, prompt_n, output_n):
     generated = [int(value) for value in stdout.read_text(encoding='ascii').strip().split(',')]
-    lines = [line for line in stderr.read_text(encoding='utf-8', errors='replace').splitlines()
-             if line.startswith('prompt_tokens=')]
+    log = stderr.read_text(encoding='utf-8', errors='replace').splitlines()
+    lines = [line for line in log if line.startswith('prompt_tokens=')]
     if len(lines) != 1 or len(generated) != output_n or any(token < 0 for token in generated):
         raise ValueError(f'{stdout}, {stderr}: missing timing line or invalid generated token IDs')
     fields = dict(field.split('=', 1) for field in lines[0].split())
@@ -61,9 +61,12 @@ def read_native(stdout, stderr, prompt_n, output_n):
     prompt_s, decode_s = float(fields['prompt_s']), float(fields['decode_s'])
     if not (isfinite(prompt_s) and prompt_s > 0 and isfinite(decode_s) and decode_s >= 0):
         raise ValueError(f'{stderr}: invalid elapsed times')
+    memory = {key: float(value) for line in log if line.startswith(('weights_gpu_mib=', 'graph_gpu_mib='))
+              for key, value in (field.split('=', 1) for field in line.split())}
     return {'prompt_tokens': prompt_n, 'prompt_s': prompt_s, 'prompt_tok_s': rate(fields['prompt_tok_s']),
             'decode_tokens': output_n, 'decode_evaluations': output_n - 1, 'decode_s': decode_s,
-            'decode_tok_s': rate(fields['decode_tok_s']) if output_n > 1 else None, 'generated_ids': generated}
+            'decode_tok_s': rate(fields['decode_tok_s']) if output_n > 1 else None, 'generated_ids': generated,
+            **memory}
 
 
 def peak_vram(path):
@@ -186,7 +189,7 @@ def main():
     parser.add_argument('native', type=Path, help='path to strata-gigachat4')
     parser.add_argument('output', type=Path, help='output root (each variant gets its own new subdirectory)')
     parser.add_argument('reference', type=Path, nargs='+', help='archived variant directories with distinct names')
-    parser.add_argument('--kv', choices=('f16', 'q8_0', 'q4_0', 'k8v4'), help='override the archived cache mode')
+    parser.add_argument('--kv', choices=('f16', 'q8_0', 'q4_0'), help='override the archived cache mode')
     parser.add_argument('--kv-rotation', choices=('off', 'index', 'all'), default='off')
     parser.add_argument('--reserve-mib', type=int, help='override the archived headroom target')
     parser.add_argument('--expert-cache-mib', type=int, help='override the native binary’s expert cache budget')

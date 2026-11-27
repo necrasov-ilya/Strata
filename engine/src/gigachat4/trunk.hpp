@@ -5,7 +5,11 @@
 
 #include <span>
 
+struct ggml_backend_sched;
+
 namespace strata::gigachat4 {
+
+class ExpertBank;
 
 struct GatedNormWeights {
     ggml_tensor * weight;
@@ -59,9 +63,10 @@ struct TrunkWeights {
 };
 
 // Positions and mask are built by the caller for one causal stream. out_row is
-// a one-element I32 input if only one batch row needs logits (last token mode).
+// a one-element I32 input to emit one row. A state-only batch returns null.
 ggml_tensor * build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry & geometry,
     std::span<const Layer> layers, const TrunkWeights & weights, std::span<const BlockState> state,
-    ggml_tensor * tokens, ggml_tensor * positions, int64_t start, ggml_tensor * mask, ggml_tensor * out_row);
+    ggml_tensor * tokens, ggml_tensor * positions, int64_t start, ggml_tensor * mask, ggml_tensor * out_row,
+    bool want_logits, ExpertBank * expert_bank, ggml_backend_sched * sched);
 
 } // namespace strata::gigachat4

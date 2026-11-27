@@ -1,3 +1,4 @@
+#include "expert_bank.hpp"
 #include "trunk.hpp"
 
 #include "ggml-alloc.h"
@@ -54,9 +55,11 @@ struct Options {
     int threads = 12;
     int device = 0;
     int reserve_mib = 1024;
+    int expert_cache_mib = 0;
     int generate = 128;
     int length = 0;
     int checkpoint_every = 0;
+    int warmup = 0;
     KvMode kv = KvMode::f16;
     KvRotation rotation = KvRotation::off;
 };
@@ -82,9 +85,11 @@ Options parse(int argc, char ** argv) {
         else if (option == "--threads") options.threads = number();
         else if (option == "--gpu") options.device = number();
         else if (option == "--reserve-mib") options.reserve_mib = number();
+        else if (option == "--expert-cache-mib") options.expert_cache_mib = number();
         else if (option == "--length") options.length = number();
         else if (option == "--generate") options.generate = number();
         else if (option == "--checkpoint-every") options.checkpoint_every = number();
+        else if (option == "--warmup") options.warmup = number();
         else if (option == "--kv") {
             if (value == "f16") options.kv = KvMode::f16;
             else if (value == "q8_0") options.kv = KvMode::q8_0;
@@ -153,18 +158,27 @@ public:
         ggml_backend_t backends[]{gpu_.get(), cpu_.get()};
         scheduler_.reset(ggml_backend_sched_new(backends, nullptr, 2, graph_nodes, false, false));
         if (!scheduler_) throw std::runtime_error("could not initialize graph scheduler");
+        if (expert_bank_) expert_bank_->attach(scheduler_.get());
     }
 
-    std::span<const float> evaluate(std::span<const Token> tokens) {
+    void clear_sequence() {
+        position_ = 0;
+        graph_ = nullptr;
+        ggml_backend_buffer_clear(gpu_state_.get(), 0);
+        upload_hadamard(kv_rotation_);
+        upload_hadamard(index_rotation_);
+    }
+
+    std::span<const float> evaluate(std::span<const Token> tokens, bool want_logits = true, bool decode = false) {
         const int64_t count = tokens.size();
         const int64_t kv_used = round_kv(position_ + count);
         if (!count || kv_used > capacity_ || count > int64_t(positions_.size())) {
             throw std::runtime_error("batch exceeds allocated context");
         }
         const bool sparse = geometry_.indexer_top_k && position_ + count > geometry_.indexer_top_k;
-        const bool reused = graph_ && graph_shape_.batch == count && graph_shape_.kv_used == kv_used &&
-                            graph_shape_.sparse == sparse;
-        if (!reused) prepare({count, kv_used, sparse});
+        const GraphShape shape{count, kv_used, sparse, want_logits, decode && expert_bank_ && expert_bank_->bytes()};
+        const bool reused = graph_ && graph_shape_ == shape;
+        if (!reused) prepare(shape);
         ggml_backend_tensor_set(input_ids_, tokens.data(), 0, tokens.size_bytes());
         if (reused && count == 1) {
             // Only the newly appended position changes visibility in a decode row.
@@ -185,9 +199,17 @@ public:
         if (ggml_backend_sched_graph_compute(scheduler_.get(), graph_) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("inference graph failed");
         }
-        ggml_backend_tensor_get(output_, logits_.data(), 0, logits_.size() * sizeof(float));
+        if (output_) ggml_backend_tensor_get(output_, logits_.data(), 0, logits_.size() * sizeof(float));
         position_ += count;
-        return logits_;
+        return output_ ? std::span<const float>(logits_) : std::span<const float>();
+    }
+
+    size_t workspace_mib() const {
+        return (ggml_backend_sched_get_buffer_size(scheduler_.get(), gpu_.get()) + MiB - 1) / MiB;
+    }
+
+    void log_expert_bank() const {
+        if (expert_bank_) expert_bank_->log(std::cerr);
     }
 
 private:
@@ -195,6 +217,9 @@ private:
         int64_t batch;
         int64_t kv_used;
         bool sparse;
+        bool want_logits;
+        bool cached_experts;
+        bool operator==(const GraphShape &) const = default;
     };
 
     void prepare(GraphShape shape) {
@@ -206,10 +231,13 @@ private:
         input_ids_ = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, shape.batch);
         input_pos_ = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, shape.batch);
         input_mask_ = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, shape.kv_used, shape.batch);
-        auto * last = shape.batch == 1 ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        auto * last = shape.want_logits && shape.batch > 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
         ggml_set_input(input_ids_);
         ggml_set_input(input_pos_);
         ggml_set_input(input_mask_);
+        // Keep the cached mask in VRAM: decode appends one cell, not a full H2D copy.
+        ggml_backend_sched_set_tensor_backend(sched, input_mask_, gpu_.get());
+        ggml_backend_sched_set_tensor_backend(sched, input_pos_, gpu_.get());
         // Decode extends the previous mask, so its storage must survive the graph.
         ggml_set_output(input_mask_);
         if (last) {
@@ -217,7 +245,8 @@ private:
             ggml_set_output(last);
         }
         output_ = build_trunk(ctx, graph_, geometry_, model_.layers(), trunk_, state_, input_ids_,
-                              input_pos_, position_, input_mask_, last);
+                              input_pos_, position_, input_mask_, last, shape.want_logits,
+                              shape.cached_experts ? expert_bank_.get() : nullptr, sched);
         if (!ggml_backend_sched_alloc_graph(sched, graph_)) throw std::runtime_error("could not allocate inference graph");
         if (last) {
             const auto row = static_cast<int32_t>(shape.batch - 1);
@@ -258,10 +287,10 @@ private:
             (rotate_index && g.indexer_key_length % 128)) {
             throw std::runtime_error("cache dimensions do not support Hadamard rotation");
         }
-        auto * kv_rotation = rotate_keys ? ggml_new_tensor_2d(state_ctx, GGML_TYPE_F32, 64, 64) : nullptr;
-        auto * index_rotation = rotate_index ? ggml_new_tensor_2d(state_ctx, GGML_TYPE_F32, 128, 128) : nullptr;
-        if (kv_rotation) persistent += ggml_nbytes(kv_rotation);
-        if (index_rotation) persistent += ggml_nbytes(index_rotation);
+        kv_rotation_ = rotate_keys ? ggml_new_tensor_2d(state_ctx, GGML_TYPE_F32, 64, 64) : nullptr;
+        index_rotation_ = rotate_index ? ggml_new_tensor_2d(state_ctx, GGML_TYPE_F32, 128, 128) : nullptr;
+        if (kv_rotation_) persistent += ggml_nbytes(kv_rotation_);
+        if (index_rotation_) persistent += ggml_nbytes(index_rotation_);
         for (size_t i = 0; i < state_.size(); ++i) {
             auto & s = state_[i];
             const auto & layer = model_.layers()[i];
@@ -272,23 +301,31 @@ private:
                 persistent += ggml_nbytes(s.conv) + ggml_nbytes(s.recurrence);
             } else {
                 s.mla.kv = ggml_new_tensor_2d(state_ctx, key_type, g.key_length, capacity_);
-                s.mla.kv_rotation = kv_rotation;
+                s.mla.kv_rotation = kv_rotation_;
                 persistent += ggml_nbytes(s.mla.kv);
                 if (layer.indexer) {
                     s.mla.index = ggml_new_tensor_2d(state_ctx, index_type, g.indexer_key_length, capacity_);
-                    s.mla.index_rotation = index_rotation;
+                    s.mla.index_rotation = index_rotation_;
                     persistent += ggml_nbytes(s.mla.index);
                 }
             }
         }
-        const uint64_t scratch = std::max<uint64_t>(512 * MiB, uint64_t(opts.batch) * capacity_ * 12);
+        // DSA materializes one score and one mask per query/key pair. Allow
+        // additional room for grouped matmuls, radix top-k and CUDA workspaces.
+        const uint64_t dsa = g.indexer_top_k && capacity_ > g.indexer_top_k
+                           ? uint64_t(opts.batch) * capacity_ * (sizeof(float) + sizeof(ggml_fp16_t)) : 0;
+        // The mixed-precision flash kernel expands the shared K/V latent once.
+        const uint64_t expanded_k = opts.kv == KvMode::f16 ? 0 : capacity_ * g.key_length * sizeof(ggml_fp16_t);
+        const uint64_t scratch = 256 * MiB + dsa + expanded_k;
         const uint64_t reserve = uint64_t(opts.reserve_mib) * MiB + scratch + persistent;
         if (reserve >= free) throw std::runtime_error("insufficient VRAM for cache, workspace and requested headroom");
         const uint64_t budget = free - reserve;
         uint64_t required = 0;
         std::vector<uint64_t> experts(blocks_.size());
+        const Tensor * embedding = nullptr;
         for (const auto & tensor : model_.tensors()) {
             if (tensor.routed_expert) experts[tensor.layer] += tensor.bytes;
+            else if (!model_.output_tied() && tensor.info->name == "token_embd.weight") embedding = &tensor;
             else required += tensor.bytes;
         }
         if (required > budget) throw std::runtime_error("insufficient VRAM for non-routed weights");
@@ -298,6 +335,8 @@ private:
             if (experts[i] <= budget - gpu_weights) gpu_weights += experts[i];
             else offload[i] = true;
         }
+        const bool host_embedding = embedding && embedding->bytes > budget - gpu_weights;
+        if (embedding && !host_embedding) gpu_weights += embedding->bytes;
         const auto & tensors = model_.tensors();
         std::unordered_map<std::string_view, ggml_tensor *> named;
         named.reserve(tensors.size());
@@ -306,7 +345,7 @@ private:
         uint64_t host_weights = 0;
         for (const auto & tensor : tensors) {
             const auto & info = *tensor.info;
-            const bool host = tensor.routed_expert && offload[tensor.layer];
+            const bool host = (tensor.routed_expert && offload[tensor.layer]) || (host_embedding && &tensor == embedding);
             int64_t dims[GGML_MAX_DIMS] = {1, 1, 1, 1};
             std::copy(info.shape.begin(), info.shape.end(), dims);
             auto * descriptor = ggml_new_tensor(host ? cpu_ctx_.get() : gpu_ctx_.get(),
@@ -316,11 +355,11 @@ private:
             if (host) {
                 auto * data = const_cast<uint8_t *>(tensor.data);
                 if (reinterpret_cast<uintptr_t>(data) % ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type())) {
-                    throw std::runtime_error("misaligned mapped expert tensor: " + info.name);
+                    throw std::runtime_error("misaligned mapped tensor: " + info.name);
                 }
                 Buffer buffer(ggml_backend_cpu_buffer_from_ptr(data, tensor.bytes), ggml_backend_buffer_free);
                 if (!buffer || ggml_backend_tensor_alloc(buffer.get(), descriptor, data) != GGML_STATUS_SUCCESS) {
-                    throw std::runtime_error("could not map CPU expert tensor: " + info.name);
+                    throw std::runtime_error("could not map CPU tensor: " + info.name);
                 }
                 ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                 cpu_buffers_.push_back(std::move(buffer));
@@ -332,9 +371,7 @@ private:
         gpu_state_.reset(ggml_backend_alloc_ctx_tensors(state_ctx, gpu_.get()));
         gpu_weights_.reset(ggml_backend_alloc_ctx_tensors(gpu_ctx_.get(), gpu_.get()));
         if (!gpu_state_ || !gpu_weights_) throw std::runtime_error("could not allocate GPU weights and state");
-        ggml_backend_buffer_clear(gpu_state_.get(), 0);
-        upload_hadamard(kv_rotation);
-        upload_hadamard(index_rotation);
+        clear_sequence();
         ggml_backend_buffer_set_usage(gpu_weights_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         for (size_t i = 0; i < tensors.size(); ++i) {
             if (descriptors[i]) {
@@ -342,8 +379,12 @@ private:
             }
         }
         bind_weights(named);
+        if (opts.expert_cache_mib) {
+            const auto cache_budget = std::min(budget - gpu_weights, uint64_t(opts.expert_cache_mib) * MiB);
+            expert_bank_ = std::make_unique<ExpertBank>(gpu_.get(), blocks_, model_.layers(), g.expert_count, cache_budget);
+        }
         std::cerr << "weights_gpu_mib=" << double(gpu_weights) / MiB << " weights_host_mib=" << double(host_weights) / MiB
-                  << " state_mib=" << double(persistent) / MiB << '\n';
+                  << " state_mib=" << double(persistent) / MiB << " reserved_workspace_mib=" << double(scratch) / MiB << '\n';
     }
 
     void bind_weights(const std::unordered_map<std::string_view, ggml_tensor *> & named) {
@@ -404,6 +445,7 @@ private:
     Context state_ctx_, gpu_ctx_, cpu_ctx_, graph_ctx_;
     Buffer gpu_weights_, gpu_state_;
     std::vector<Buffer> cpu_buffers_;
+    std::unique_ptr<ExpertBank> expert_bank_;
     Scheduler scheduler_;
     std::vector<BlockWeights> blocks_;
     std::vector<BlockState> state_;
@@ -417,12 +459,15 @@ private:
     ggml_tensor * input_pos_ = nullptr;
     ggml_tensor * input_mask_ = nullptr;
     ggml_tensor * output_ = nullptr;
+    ggml_tensor * kv_rotation_ = nullptr;
+    ggml_tensor * index_rotation_ = nullptr;
 };
 
 int run(int argc, char ** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << "strata-gigachat4 --model FILE --tokens PROMPT.i32 [--context N] [--batch N] [--gpu N]\n"
-                     "                 [--threads N] [--reserve-mib N] [--length N] [--generate N]\n"
+                     "                 [--threads N] [--reserve-mib N] [--expert-cache-mib N] [--warmup N]\n"
+                     "                 [--length N] [--generate N]\n"
                      "                 [--kv f16|q8_0|q4_0] [--kv-rotation off|index|all]\n"
                      "                 [--dump-logits FILE | --dump-logits PREFIX --checkpoint-every N]\n";
         return 0;
@@ -431,20 +476,31 @@ int run(int argc, char ** argv) {
     const Model model(options.model);
     if (uint32_t(options.context) > model.geometry().context_length) throw std::runtime_error("context exceeds model maximum");
     const auto tokens = load_tokens(options, model.geometry().vocab_size);
+    if (size_t(options.warmup) > tokens.size()) throw std::runtime_error("warmup exceeds the input length");
     Engine engine(model, options);
+    const std::span<const Token> prompt(tokens);
+    if (options.warmup) {
+        const auto warmup = size_t(options.warmup);
+        for (size_t offset = 0; offset < warmup;) {
+            const auto count = std::min<size_t>(options.batch, warmup - offset);
+            engine.evaluate(prompt.subspan(offset, count), true);
+            offset += count;
+        }
+        engine.clear_sequence();
+    }
     auto elapsed = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
     auto start = Clock::now();
-    const std::span<const Token> prompt(tokens);
     std::span<const float> logits;
     double dump_s = 0;
     for (size_t offset = 0; offset < prompt.size();) {
         const auto count = std::min<size_t>(options.batch, prompt.size() - offset);
-        logits = engine.evaluate(prompt.subspan(offset, count));
-        offset += count;
-        const bool final = offset == prompt.size();
-        if (options.logits.empty() || (!final && (!options.checkpoint_every || offset % options.checkpoint_every))) {
-            continue;
-        }
+        const auto end = offset + count;
+        const bool final = end == prompt.size();
+        const bool dump = !options.logits.empty() &&
+                          (final || (options.checkpoint_every && end % options.checkpoint_every == 0));
+        logits = engine.evaluate(prompt.subspan(offset, count), dump || (final && options.generate));
+        offset = end;
+        if (!dump) continue;
         const auto dump_start = Clock::now();
         const auto path = options.checkpoint_every ? options.logits + '-' + std::to_string(offset) + ".f32" : options.logits;
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -459,7 +515,7 @@ int run(int argc, char ** argv) {
         const auto next = static_cast<Token>(std::max_element(logits.begin(), logits.end()) - logits.begin());
         if (i) std::cout << ',';
         std::cout << next;
-        if (i + 1 < options.generate) logits = engine.evaluate(std::span<const Token>(&next, 1));
+        if (i + 1 < options.generate) logits = engine.evaluate(std::span<const Token>(&next, 1), true, true);
     }
     const double decode_s = elapsed(start);
     std::cout << '\n';
@@ -468,6 +524,8 @@ int run(int argc, char ** argv) {
               << " decode_s=" << decode_s;
     if (options.generate > 1) std::cerr << " decode_tok_s=" << (options.generate - 1) / decode_s;
     std::cerr << '\n';
+    std::cerr << "graph_gpu_mib=" << engine.workspace_mib() << '\n';
+    engine.log_expert_bank();
     return 0;
 }
 

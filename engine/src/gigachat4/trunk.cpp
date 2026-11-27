@@ -2,6 +2,8 @@
 // 0541e50e2fd463b376a3332fd891243aa5ce9c6a (src/models/gigachat4.cpp).
 #include "trunk.hpp"
 
+#include "expert_bank.hpp"
+
 #include "ggml.h"
 
 #include <cmath>
@@ -27,7 +29,8 @@ ggml_tensor * dense_ffn(ggml_context * ctx, ggml_tensor * x, const FeedForwardWe
 }
 
 ggml_tensor * routed_ffn(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * x,
-                         const Geometry & g, const Layer & layer, const RoutedWeights & w) {
+                         const Geometry & g, const Layer & layer, const RoutedWeights & w,
+                         ExpertBank * expert_bank, ggml_backend_sched * sched, size_t il) {
     const auto batch = x->ne[1];
     const auto used = layer.experts_used;
     auto * probs = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w.router, x));
@@ -45,11 +48,13 @@ ggml_tensor * routed_ffn(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * 
     }
     // Keep the router adjacent in the graph so the backend can fuse the routing ops.
     ggml_build_forward_expand(graph, weights);
+    auto mats = w.experts;
+    if (expert_bank && batch == 1) ids = expert_bank->remap(ctx, graph, sched, il, mats, ids);
     auto * in = ggml_reshape_3d(ctx, x, g.embedding_length, 1, batch);
-    auto * up = ggml_mul_mat_id(ctx, w.experts.up, in, ids);
-    auto * gate = ggml_mul_mat_id(ctx, w.experts.gate, in, ids);
+    auto * up = ggml_mul_mat_id(ctx, mats.up, in, ids);
+    auto * gate = ggml_mul_mat_id(ctx, mats.gate, in, ids);
     auto * active = activate(ctx, gate, up, layer.swiglu_clamp_exp);
-    auto * experts = ggml_mul(ctx, ggml_mul_mat_id(ctx, w.experts.down, active, ids), weights);
+    auto * experts = ggml_mul(ctx, ggml_mul_mat_id(ctx, mats.down, active, ids), weights);
     auto * result = ggml_view_2d(ctx, experts, g.embedding_length, batch, experts->nb[2], 0);
     for (uint32_t i = 1; i < used; ++i) {
         auto * row = ggml_view_2d(ctx, experts, g.embedding_length, batch, experts->nb[2], i * experts->nb[1]);
@@ -104,7 +109,8 @@ ggml_tensor * recurrent(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * x
 
 ggml_tensor * build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry & g,
     std::span<const Layer> layers, const TrunkWeights & weights, std::span<const BlockState> state,
-    ggml_tensor * tokens, ggml_tensor * positions, int64_t start, ggml_tensor * mask, ggml_tensor * out_row) {
+    ggml_tensor * tokens, ggml_tensor * positions, int64_t start, ggml_tensor * mask, ggml_tensor * out_row,
+    bool want_logits, ExpertBank * expert_bank, ggml_backend_sched * sched) {
     auto * x = ggml_get_rows(ctx, weights.embedding, tokens);
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto & l = layers[i];
@@ -130,6 +136,10 @@ ggml_tensor * build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometr
             };
             attn = build_mla(ctx, graph, config, w.mla, state[i].mla, input, positions, start, mask);
         }
+        if (!want_logits && i + 1 == layers.size()) {
+            // No later layer consumes this output; only its recurrent/MLA writes are needed.
+            return nullptr;
+        }
         if (out_row && i + 1 == layers.size()) {
             // State writes for the entire batch have already been attached to the graph.
             attn = ggml_get_rows(ctx, attn, out_row);
@@ -139,7 +149,7 @@ ggml_tensor * build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometr
         input = gated_norm(ctx, x, w.ffn_norm, g.rms_norm_epsilon);
         auto * ff = dense_ffn(ctx, input, w.dense, l.swiglu_clamp_shexp);
         if (!l.dense) {
-            ff = ggml_add(ctx, routed_ffn(ctx, graph, input, g, l, w.routed), ff);
+            ff = ggml_add(ctx, routed_ffn(ctx, graph, input, g, l, w.routed, expert_bank, sched, i), ff);
         }
         x = ggml_add(ctx, x, gated_norm(ctx, ff, w.ffn_post, g.rms_norm_epsilon));
     }

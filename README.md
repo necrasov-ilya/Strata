@@ -184,6 +184,12 @@ On this checkpoint, shared Q8 costs 5,984 bytes per token across the eight MLA l
 
 The single-stream CUDA runner reuses the scheduled graph inside each 256-row cache tile. The sparse indexer and mask still select the checkpoint's original causal top-k; no attention window is substituted.
 
+Prefill chunks that do not need logits update the final layer's cache without projecting a vocabulary row. Untied input embeddings stay memory-mapped on the CPU when GPU room is needed for routed experts.
+
+`--expert-cache-mib N` enables an experimental decode-only GPU cache for experts in CPU-resident layers. It uses spare VRAM after whole layers are placed, up to `N` MiB, without changing routing or quantization. Prefill continues to use the original placements; the runner logs cache hits, misses and uploaded bytes.
+
+Replay archived prompts with `python3 engine/bench/gigachat4_native.py NATIVE OUTPUT REFERENCE_VARIANT [REFERENCE_VARIANT ...] --warmup 256`. Prompts and cache precision match the archived run; output IDs, paired speeds, placement logs and sampled VRAM are recorded separately for each seed.
+
 To compare final prompt logits against llama.cpp on the same token IDs:
 
 ```bash

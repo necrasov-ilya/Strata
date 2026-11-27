@@ -210,6 +210,8 @@ The native runner and the reference benchmark both accept `--mtp N` for the bund
 
 Add `--mtp N` to the native replay harness to include proposed/accepted token counts and wall time broken down into draft, verification, and accepted-state commit.
 
+For a new weight quantization, run `python3 engine/bench/gigachat4_quant_gate.py run LLAMA_SERVER GSM8K_TEST_JSONL OFFICIAL_Q4_K_M CANDIDATE OUTPUT --exclude PRIOR_SAMPLE_JSON`. It saves every answer and checks the one-sided 95% upper bound on paired accuracy loss against a two-percentage-point margin. Add `--reuse-reference PREVIOUS_OUTPUT` to reuse the same completed official baseline for another candidate.
+
 ### GigaChat4 on one RTX 3090
 
 Mixed20 GGUF, FP16 cache, 256-token microbatches, 1 GiB target headroom. Three paired prompts per context, each filling the window minus 512 tokens, with 128 greedy output tokens. Throughput is the median of each engine's timing; peak VRAM is whole-device usage sampled every 250 ms. Strata at `022475d`, llama.cpp at `0541e50`.

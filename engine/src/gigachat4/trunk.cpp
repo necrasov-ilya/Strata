@@ -10,23 +10,46 @@
 #include <limits>
 
 namespace strata::gigachat4 {
-namespace {
 
-ggml_tensor * gated_norm(ggml_context * ctx, ggml_tensor * x, const GatedNormWeights & w, float eps) {
+ggml_tensor * build_gated_norm(ggml_context * ctx, ggml_tensor * x, const GatedNormWeights & w, float eps) {
     auto * norm = ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), w.weight);
     auto * gate = ggml_mul_mat(ctx, w.down, ggml_silu(ctx, ggml_mul_mat(ctx, w.up, norm)));
     return ggml_scale(ctx, ggml_mul(ctx, norm, ggml_sigmoid(ctx, gate)), 2.0f);
 }
 
-ggml_tensor * activate(ggml_context * ctx, ggml_tensor * gate, ggml_tensor * up, float limit) {
+static ggml_tensor * activate(ggml_context * ctx, ggml_tensor * gate, ggml_tensor * up, float limit) {
     return limit > 1e-6f ? ggml_swiglu_clamp(ctx, gate, up, limit) : ggml_swiglu_split(ctx, gate, up);
 }
 
-ggml_tensor * dense_ffn(ggml_context * ctx, ggml_tensor * x, const FeedForwardWeights & w, float limit) {
+ggml_tensor * build_dense_ffn(ggml_context * ctx, ggml_tensor * x, const FeedForwardWeights & w, float limit) {
     auto * up = ggml_mul_mat(ctx, w.up, x);
     auto * gate = ggml_mul_mat(ctx, w.gate, x);
     return ggml_mul_mat(ctx, w.down, activate(ctx, gate, up, limit));
 }
+
+ggml_tensor * build_lm_head(ggml_context * ctx, ggml_tensor * x, ggml_tensor * weight, float cap) {
+    x = ggml_mul_mat(ctx, weight, x);
+    if (cap > 0.0f) x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / cap)), cap);
+    return x;
+}
+
+MlaConfig make_mla_config(const Geometry & g, const Layer & l) {
+    return {
+        .n_embd = g.embedding_length, .n_head = l.heads,
+        .n_q_lora = g.q_lora_rank, .n_kv_lora = g.kv_lora_rank,
+        .n_qk_nope = g.mla_key_length - g.rope_dimensions, .n_rot = static_cast<int>(g.rope_dimensions),
+        .n_v = g.mla_value_length,
+        .indexer_n_head = g.indexer_head_count, .indexer_head_size = g.indexer_key_length,
+        .indexer_top_k = static_cast<int>(g.indexer_top_k), .rms_eps = g.rms_norm_epsilon,
+        .rope_ctx_orig = static_cast<int32_t>(g.rope_original_context_length),
+        .rope_freq_base = g.rope_freq_base, .rope_freq_scale = g.rope_freq_scale,
+        .yarn_ext_factor = g.rope_ext_factor, .yarn_attn_factor = g.rope_attn_factor,
+        .yarn_beta_fast = g.rope_yarn_beta_fast, .yarn_beta_slow = g.rope_yarn_beta_slow,
+        .rope_yarn_log_mul = g.rope_yarn_log_mul,
+    };
+}
+
+namespace {
 
 ggml_tensor * routed_ffn(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * x,
                          const Geometry & g, const Layer & layer, const RoutedWeights & w,
@@ -64,7 +87,7 @@ ggml_tensor * routed_ffn(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * 
 }
 
 ggml_tensor * recurrent(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * x,
-                        const Geometry & g, const GdnWeights & w, const BlockState & state) {
+                        const Geometry & g, const GdnWeights & w, const BlockState & state, GdnTrace * trace) {
     const int64_t batch = x->ne[1];
     const int64_t dim = g.ssm_state_size;
     const int64_t hk = g.ssm_group_count;
@@ -74,8 +97,19 @@ ggml_tensor * recurrent(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * x
     const int64_t channels = 2 * dim * hk + inner;
     auto * qkv = ggml_mul_mat(ctx, w.qkv, x);
     auto * conv_in = ggml_concat(ctx, state.conv, ggml_transpose(ctx, qkv), 0);
-    auto * conv_tail = ggml_view_2d(ctx, conv_in, history, channels, conv_in->nb[1], batch * conv_in->nb[0]);
-    ggml_build_forward_expand(graph, ggml_cpy(ctx, conv_tail, state.conv));
+    if (trace) {
+        trace->convolution = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, history, channels, batch);
+        ggml_set_output(trace->convolution);
+        for (int64_t row = 0; row < batch; ++row) {
+            auto * src = ggml_view_2d(ctx, conv_in, history, channels, conv_in->nb[1], (row + 1) * conv_in->nb[0]);
+            auto * dst = ggml_view_2d(ctx, trace->convolution, history, channels, trace->convolution->nb[1],
+                                      row * trace->convolution->nb[2]);
+            ggml_build_forward_expand(graph, ggml_cpy(ctx, src, dst));
+        }
+    } else {
+        auto * tail = ggml_view_2d(ctx, conv_in, history, channels, conv_in->nb[1], batch * conv_in->nb[0]);
+        ggml_build_forward_expand(graph, ggml_cpy(ctx, tail, state.conv));
+    }
     auto * conv = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, w.conv));
     const auto head_stride = ggml_row_size(conv->type, dim);
     auto * q = ggml_view_3d(ctx, conv, dim, hk, batch, head_stride, conv->nb[1], 0);
@@ -93,11 +127,16 @@ ggml_tensor * recurrent(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * x
     beta = ggml_reshape_3d(ctx, beta, 1, hv, batch);
     auto * alpha = ggml_softplus(ctx, ggml_add(ctx, ggml_mul_mat(ctx, w.alpha, x), w.dt));
     auto * decay = ggml_reshape_3d(ctx, ggml_mul(ctx, alpha, w.a), 1, hv, batch);
-    auto * combined = ggml_gated_delta_net(ctx, q, k, v, decay, beta, state.recurrence, 1);
+    auto * combined = ggml_gated_delta_net(ctx, q, k, v, decay, beta, state.recurrence, trace ? int(batch) : 1);
     const auto d = ggml_row_size(combined->type, dim);
     const auto out_stride = ggml_row_size(combined->type, inner);
-    auto * next = ggml_view_3d(ctx, combined, dim, dim, hv, d, d * dim, out_stride * batch);
-    ggml_build_forward_expand(graph, ggml_cpy(ctx, next, state.recurrence));
+    if (trace) {
+        trace->combined = combined;
+        ggml_set_output(combined);
+    } else {
+        auto * next = ggml_view_3d(ctx, combined, dim, dim, hv, d, d * dim, out_stride * batch);
+        ggml_build_forward_expand(graph, ggml_cpy(ctx, next, state.recurrence));
+    }
     auto * out = ggml_view_3d(ctx, combined, dim, hv, batch, d, out_stride, 0);
     out = ggml_mul(ctx, ggml_rms_norm(ctx, out, g.rms_norm_epsilon), w.norm);
     auto * z = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w.z, x), dim, hv, batch);
@@ -107,60 +146,52 @@ ggml_tensor * recurrent(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * x
 
 } // namespace
 
-ggml_tensor * build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry & g,
+TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry & g,
     std::span<const Layer> layers, const TrunkWeights & weights, std::span<const BlockState> state,
     ggml_tensor * tokens, ggml_tensor * positions, int64_t start, ggml_tensor * mask, ggml_tensor * out_row,
-    bool want_logits, ExpertBank * expert_bank, ggml_backend_sched * sched) {
+    bool want_logits, bool want_hidden, std::span<GdnTrace> trace, ExpertBank * expert_bank, ggml_backend_sched * sched) {
     auto * x = ggml_get_rows(ctx, weights.embedding, tokens);
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto & l = layers[i];
         const auto & w = weights.blocks[i];
-        auto * input = gated_norm(ctx, x, w.attn_norm, g.rms_norm_epsilon);
+        auto * input = build_gated_norm(ctx, x, w.attn_norm, g.rms_norm_epsilon);
         ggml_build_forward_expand(graph, input);
         ggml_tensor * attn;
         if (l.recurrent) {
-            attn = recurrent(ctx, graph, input, g, w.gdn, state[i]);
+            attn = recurrent(ctx, graph, input, g, w.gdn, state[i], trace.empty() ? nullptr : &trace[i]);
         } else {
-            const MlaConfig config{
-                .n_embd = g.embedding_length, .n_head = l.heads,
-                .n_q_lora = g.q_lora_rank, .n_kv_lora = g.kv_lora_rank,
-                .n_qk_nope = g.mla_key_length - g.rope_dimensions, .n_rot = static_cast<int>(g.rope_dimensions),
-                .n_v = g.mla_value_length,
-                .indexer_n_head = g.indexer_head_count, .indexer_head_size = g.indexer_key_length,
-                .indexer_top_k = static_cast<int>(g.indexer_top_k), .rms_eps = g.rms_norm_epsilon,
-                .rope_ctx_orig = static_cast<int32_t>(g.rope_original_context_length),
-                .rope_freq_base = g.rope_freq_base, .rope_freq_scale = g.rope_freq_scale,
-                .yarn_ext_factor = g.rope_ext_factor, .yarn_attn_factor = g.rope_attn_factor,
-                .yarn_beta_fast = g.rope_yarn_beta_fast, .yarn_beta_slow = g.rope_yarn_beta_slow,
-                .rope_yarn_log_mul = g.rope_yarn_log_mul,
-            };
-            attn = build_mla(ctx, graph, config, w.mla, state[i].mla, input, positions, start, mask);
+            attn = build_mla(ctx, graph, make_mla_config(g, l), w.mla, state[i].mla, input, positions, start, mask);
         }
-        if (!want_logits && i + 1 == layers.size()) {
+        if (!want_logits && !want_hidden && i + 1 == layers.size()) {
             // No later layer consumes this output; only its recurrent/MLA writes are needed.
-            return nullptr;
+            return {};
         }
-        if (out_row && i + 1 == layers.size()) {
+        if (out_row && !want_hidden && i + 1 == layers.size()) {
             // State writes for the entire batch have already been attached to the graph.
             attn = ggml_get_rows(ctx, attn, out_row);
             x = ggml_get_rows(ctx, x, out_row);
         }
-        x = ggml_add(ctx, x, gated_norm(ctx, attn, w.attn_post, g.rms_norm_epsilon));
-        input = gated_norm(ctx, x, w.ffn_norm, g.rms_norm_epsilon);
-        auto * ff = dense_ffn(ctx, input, w.dense, l.swiglu_clamp_shexp);
+        x = ggml_add(ctx, x, build_gated_norm(ctx, attn, w.attn_post, g.rms_norm_epsilon));
+        input = build_gated_norm(ctx, x, w.ffn_norm, g.rms_norm_epsilon);
+        auto * ff = build_dense_ffn(ctx, input, w.dense, l.swiglu_clamp_shexp);
         if (!l.dense) {
             ff = ggml_add(ctx, routed_ffn(ctx, graph, input, g, l, w.routed, expert_bank, sched, i), ff);
         }
-        x = ggml_add(ctx, x, gated_norm(ctx, ff, w.ffn_post, g.rms_norm_epsilon));
+        x = ggml_add(ctx, x, build_gated_norm(ctx, ff, w.ffn_post, g.rms_norm_epsilon));
     }
-    x = ggml_mul_mat(ctx, weights.output, gated_norm(ctx, x, weights.output_norm, g.rms_norm_epsilon));
-    if (g.final_logit_softcapping > 0.0f) {
-        const float cap = g.final_logit_softcapping;
-        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / cap)), cap);
+    auto * norm = build_gated_norm(ctx, x, weights.output_norm, g.rms_norm_epsilon);
+    if (want_hidden) {
+        ggml_set_output(norm);
+        ggml_build_forward_expand(graph, norm);
     }
-    ggml_set_output(x);
-    ggml_build_forward_expand(graph, x);
-    return x;
+    ggml_tensor * output = nullptr;
+    if (want_logits) {
+        auto * row = want_hidden && out_row ? ggml_get_rows(ctx, norm, out_row) : norm;
+        output = build_lm_head(ctx, row, weights.output, g.final_logit_softcapping);
+        ggml_set_output(output);
+        ggml_build_forward_expand(graph, output);
+    }
+    return {output, want_hidden ? norm : nullptr};
 }
 
 } // namespace strata::gigachat4

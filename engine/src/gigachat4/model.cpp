@@ -32,11 +32,13 @@ public:
     }
 
     template<class T>
-    void layer_field(std::string_view field, std::vector<Layer>& layers, uint32_t count, T Layer::* member) {
+    void layer_field(std::string_view field, std::vector<Layer>& layers, uint32_t count, T Layer::* member,
+                     Layer* nextn = nullptr) {
         const auto* value = get(field, true);
         if (value->type != MetaType::ARRAY) {
             const T entry = scalar<T>(*value, field);
             for (auto& layer : layers) layer.*member = entry;
+            if (nextn) nextn->*member = entry;
             return;
         }
         if (value->count != count || value->items.size() != count) {
@@ -45,6 +47,7 @@ public:
         for (uint32_t i = 0; i < count; ++i) {
             const T entry = scalar<T>(value->items[i], field, true);
             if (i < layers.size()) layers[i].*member = entry;
+            else if (nextn && i == layers.size()) nextn->*member = entry;
         }
     }
 
@@ -103,7 +106,7 @@ bool is_nextn_tensor(std::string_view name, const Geometry& g) {
     return parsed.ec == std::errc{} && parsed.ptr == end && layer >= g.trunk_layers && layer < g.block_count;
 }
 
-void read_layout(const GgufFile& file, Geometry& g, std::vector<Layer>& layers) {
+void read_layout(const GgufFile& file, Geometry& g, std::vector<Layer>& layers, Layer* nextn) {
     const auto* arch = file.get("general.architecture");
     if (!arch || arch->type != MetaType::STRING || arch->s != "gigachat4") {
         fail("expected general.architecture = gigachat4 in " + file.path());
@@ -126,6 +129,7 @@ void read_layout(const GgufFile& file, Geometry& g, std::vector<Layer>& layers) 
     g.nextn_layers = m.read<uint32_t>("nextn_predict_layers", 0);
     // Match the reference's maximum layer count; the reader retains numeric arrays at this size.
     if (g.block_count > 512 || g.nextn_layers >= g.block_count) fail("invalid block_count or nextn_predict_layers");
+    if (nextn && g.nextn_layers != 1) fail("NextN requires gigachat4.nextn_predict_layers = 1");
     g.trunk_layers = g.block_count - g.nextn_layers;
     g.leading_dense_layers = m.read<uint32_t>("leading_dense_block_count");
     if (g.leading_dense_layers > g.trunk_layers) fail("leading_dense_block_count exceeds the trunk layer count");
@@ -227,15 +231,15 @@ void read_layout(const GgufFile& file, Geometry& g, std::vector<Layer>& layers) 
     }
 
     layers.resize(g.trunk_layers);
-    m.layer_field("attention.head_count", layers, g.block_count, &Layer::heads);
-    m.layer_field("attention.head_count_kv", layers, g.block_count, &Layer::kv_heads);
-    m.layer_field("feed_forward_length", layers, g.block_count, &Layer::ffn_length);
-    m.layer_field("expert_feed_forward_length", layers, g.block_count, &Layer::expert_ffn_length);
-    m.layer_field("expert_used_count", layers, g.block_count, &Layer::experts_used);
+    m.layer_field("attention.head_count", layers, g.block_count, &Layer::heads, nextn);
+    m.layer_field("attention.head_count_kv", layers, g.block_count, &Layer::kv_heads, nextn);
+    m.layer_field("feed_forward_length", layers, g.block_count, &Layer::ffn_length, nextn);
+    m.layer_field("expert_feed_forward_length", layers, g.block_count, &Layer::expert_ffn_length, nextn);
+    m.layer_field("expert_used_count", layers, g.block_count, &Layer::experts_used, nextn);
     m.layer_field("attention.recurrent_layers", layers, g.block_count, &Layer::recurrent);
     m.layer_field("attention.indexer.types", layers, g.trunk_layers, &Layer::indexer);
-    m.layer_field("swiglu_clamp_exp", layers, g.block_count, &Layer::swiglu_clamp_exp);
-    m.layer_field("swiglu_clamp_shexp", layers, g.block_count, &Layer::swiglu_clamp_shexp);
+    m.layer_field("swiglu_clamp_exp", layers, g.block_count, &Layer::swiglu_clamp_exp, nextn);
+    m.layer_field("swiglu_clamp_shexp", layers, g.block_count, &Layer::swiglu_clamp_shexp, nextn);
     m.reject_unknown();
 
     bool saw_recurrent = false;
@@ -259,6 +263,21 @@ void read_layout(const GgufFile& file, Geometry& g, std::vector<Layer>& layers) 
         }
     }
     if (!saw_recurrent || !saw_mla) fail("the trunk must contain both recurrent and MLA blocks");
+
+    if (nextn) {
+        // NextN is dense MLA regardless of the trunk's recurrent or indexer masks.
+        nextn->dense = true;
+        nextn->indexer = has_indexer;
+        if (!nextn->heads || nextn->kv_heads != 1 ||
+            uint64_t(nextn->heads) * std::max(g.mla_key_length, g.mla_value_length) > max_index) {
+            fail("invalid MLA configuration at NextN block " + std::to_string(g.trunk_layers));
+        }
+        // The reference registers dense FFN tensors using the model's common width.
+        if (!nextn->ffn_length || nextn->ffn_length != layers.front().ffn_length ||
+            nextn->swiglu_clamp_exp < 0 || nextn->swiglu_clamp_shexp < 0) {
+            fail("invalid or unsupported FFN configuration at NextN block " + std::to_string(g.trunk_layers));
+        }
+    }
 }
 
 // GGUF type IDs for the two supported recipes. The small F32 weights and MLA K_B
@@ -278,7 +297,8 @@ bool allowed_type(uint32_t type, Format format) {
 
 class TensorResolver {
 public:
-    TensorResolver(const GgufModel& gguf, std::vector<Tensor>& tensors) : gguf_(gguf), tensors_(tensors) {}
+    TensorResolver(const GgufModel& gguf, std::vector<Tensor>& tensors, const char* section)
+        : gguf_(gguf), tensors_(tensors), section_(section) {}
 
     bool add(const std::string& name, std::initializer_list<uint64_t> shape, Format format = Format::Matrix,
              int layer = -1, bool expert = false, bool optional = false) {
@@ -286,7 +306,7 @@ public:
         const auto* info = gguf_.find(name, &shard_index);
         if (!info) {
             if (optional) return false;
-            fail("missing trunk tensor '" + name + "'");
+            missing(name);
         }
         if (!std::equal(shape.begin(), shape.end(), info->shape.begin(), info->shape.end())) {
             fail("wrong shape for tensor '" + name + "'");
@@ -304,23 +324,31 @@ public:
         return true;
     }
 
-    void norm(const std::string& stem, uint64_t width, uint64_t rank, int layer = -1) {
-        add(stem + ".weight", {width}, Format::F32, layer);
-        add(stem + "_gate_up.weight", {width, rank}, Format::F32, layer);
-        add(stem + "_gate_down.weight", {rank, width}, Format::F32, layer);
+    void norm(const std::string& stem, uint64_t width, uint64_t rank, int layer = -1, bool optional = false) {
+        const bool weight = add(stem + ".weight", {width}, Format::F32, layer, false, optional);
+        const bool gates_optional = optional && !weight;
+        const bool up = add(stem + "_gate_up.weight", {width, rank}, Format::F32, layer, false, gates_optional);
+        const bool down = add(stem + "_gate_down.weight", {rank, width}, Format::F32, layer, false, gates_optional);
+        if (!weight && (up || down)) missing(stem + ".weight");
     }
 
 private:
+    [[noreturn]] void missing(const std::string& name) const {
+        fail("missing " + std::string(section_) + " tensor '" + name + "'");
+    }
+
     const GgufModel& gguf_;
     std::vector<Tensor>& tensors_;
+    const char* section_;
 };
 
 } // namespace
 
-Model::Model(const std::string& path) : gguf_(gguf_split_paths(path)) {
-    read_layout(gguf_.meta(), geometry_, layers_);
+Model::Model(const std::string& path, bool load_nextn) : gguf_(gguf_split_paths(path)) {
+    read_layout(gguf_.meta(), geometry_, layers_, load_nextn ? &nextn_layer_ : nullptr);
     const auto& g = geometry_;
     size_t trunk_count = 0;
+    size_t nextn_count = 0;
     for (size_t s = 0; s < gguf_.size(); ++s) {
         const auto& shard = gguf_.shard(s);
         const auto* alignment = shard.get("general.alignment");
@@ -333,11 +361,14 @@ Model::Model(const std::string& path) : gguf_(gguf_split_paths(path)) {
                 fail("unsupported metadata key '" + key + "'");
             }
         }
-        for (const auto& info : shard.tensors()) trunk_count += !is_nextn_tensor(info.name, g);
+        for (const auto& info : shard.tensors()) {
+            if (is_nextn_tensor(info.name, g)) ++nextn_count;
+            else ++trunk_count;
+        }
     }
     tensors_.reserve(trunk_count);
 
-    TensorResolver resolver(gguf_, tensors_);
+    TensorResolver resolver(gguf_, tensors_, "trunk");
     const uint64_t embd = g.embedding_length;
     const uint64_t rank = g.norm_gate_rank;
     resolver.add("token_embd.weight", {embd, g.vocab_size});
@@ -349,15 +380,14 @@ Model::Model(const std::string& path) : gguf_(gguf_split_paths(path)) {
     const uint64_t kv_lora = g.kv_lora_rank;
     const uint64_t n_expert = g.expert_count;
     const uint64_t n_shared_ff = g.expert_shared_ffn_length;
-    for (uint32_t i = 0; i < g.trunk_layers; ++i) {
-        const auto& layer = layers_[i];
+    const auto resolve_block = [&](TensorResolver& block_resolver, uint32_t i, const Layer& layer, bool nextn) {
         const std::string prefix = "blk." + std::to_string(i) + '.';
         const auto add = [&](const char* name, std::initializer_list<uint64_t> shape, Format format = Format::Matrix,
-                             bool expert = false) {
-            resolver.add(prefix + name, shape, format, static_cast<int>(i), expert);
+                             bool expert = false, bool optional = false) {
+            block_resolver.add(prefix + name, shape, format, static_cast<int>(i), expert, optional);
         };
-        const auto norm = [&](const char* name, uint64_t width) {
-            resolver.norm(prefix + name, width, rank, static_cast<int>(i));
+        const auto norm = [&](const char* name, uint64_t width, bool optional = false) {
+            block_resolver.norm(prefix + name, width, rank, static_cast<int>(i), optional);
         };
         norm("attn_norm", embd);
         norm("post_attention_norm", embd);
@@ -411,32 +441,66 @@ Model::Model(const std::string& path) : gguf_(gguf_split_paths(path)) {
             add("ffn_up_shexp.weight", {embd, n_shared_ff});
             add("ffn_down_shexp.weight", {n_shared_ff, embd});
         }
+
+        if (nextn) {
+            add("nextn.eh_proj.weight", {2 * embd, embd});
+            norm("nextn.enorm", embd);
+            norm("nextn.hnorm", embd);
+            add("nextn.embed_tokens.weight", {embd, g.vocab_size}, Format::Matrix, false, true);
+            add("nextn.shared_head_head.weight", {embd, g.vocab_size}, Format::Matrix, false, true);
+            norm("nextn.shared_head_norm", embd, true);
+        }
+    };
+    for (uint32_t i = 0; i < g.trunk_layers; ++i) resolve_block(resolver, i, layers_[i], false);
+    if (load_nextn) {
+        nextn_tensors_.reserve(nextn_count);
+        TensorResolver nextn_resolver(gguf_, nextn_tensors_, "NextN");
+        resolve_block(nextn_resolver, g.trunk_layers, nextn_layer_, true);
     }
 
-    // Each expected name is distinct and resolved in the directory. A larger
-    // directory therefore has an unsupported auxiliary scale, variant or weight.
-    if (trunk_count != tensors_.size()) {
+    // Expected names are distinct, so a larger directory has an unsupported scale, variant or weight.
+    const auto check_count = [&](std::span<const Tensor> tensors, size_t count, bool nextn) {
+        if (count == tensors.size()) return;
+        const std::string section = nextn ? "NextN" : "trunk";
         for (size_t s = 0; s < gguf_.size(); ++s) {
             for (const auto& info : gguf_.shard(s).tensors()) {
-                if (!is_nextn_tensor(info.name, g) && std::none_of(tensors_.begin(), tensors_.end(),
+                if (is_nextn_tensor(info.name, g) == nextn && std::none_of(tensors.begin(), tensors.end(),
                         [&](const Tensor& tensor) { return tensor.info == &info; })) {
-                    fail("unsupported trunk tensor '" + info.name + "'");
+                    fail("unsupported " + section + " tensor '" + info.name + "'");
                 }
             }
         }
-        fail("trunk tensor count does not match the model layout");
-    }
+        fail(section + " tensor count does not match the model layout");
+    };
+    check_count(tensors_, trunk_count, false);
+    if (load_nextn) check_count(nextn_tensors_, nextn_count, true);
 
-    std::sort(tensors_.begin(), tensors_.end(), [](const Tensor& a, const Tensor& b) {
+    const auto file_order = [](const Tensor& a, const Tensor& b) {
         return a.shard != b.shard ? a.shard < b.shard : a.info->offset < b.info->offset;
-    });
-    for (size_t i = 1; i < tensors_.size(); ++i) {
-        const auto& prev = tensors_[i - 1];
-        const auto& cur = tensors_[i];
-        if (cur.shard == prev.shard && cur.info->offset - prev.info->offset < prev.bytes) {
-            fail("overlapping trunk tensors '" + prev.info->name + "' and '" + cur.info->name + "'");
+    };
+    std::sort(tensors_.begin(), tensors_.end(), file_order);
+    if (load_nextn) std::sort(nextn_tensors_.begin(), nextn_tensors_.end(), file_order);
+
+    const Tensor* prev = nullptr;
+    const auto check_overlap = [&](const Tensor& cur) {
+        if (prev && cur.shard == prev->shard && cur.info->offset - prev->info->offset < prev->bytes) {
+            const std::string kind = load_nextn ? "tensors" : "trunk tensors";
+            fail("overlapping " + kind + " '" + prev->info->name + "' and '" + cur.info->name + "'");
         }
+        prev = &cur;
+    };
+    // Check adjacent offsets across the two sorted lists without merging or copying the views.
+    auto nextn = nextn_tensors_.begin();
+    for (const auto& tensor : tensors_) {
+        while (nextn != nextn_tensors_.end() && file_order(*nextn, tensor)) check_overlap(*nextn++);
+        check_overlap(tensor);
     }
+    while (nextn != nextn_tensors_.end()) check_overlap(*nextn++);
+}
+
+const Layer& Model::nextn_layer() const {
+    if (nextn_tensors_.empty()) fail("NextN block was not loaded");
+    return nextn_layer_;
 }
 
 } // namespace strata::gigachat4

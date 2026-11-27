@@ -206,7 +206,7 @@ With `--dump-logits PREFIX --checkpoint-every N`, the runner also saves `PREFIX-
 
 Long-context retrieval uses three distinct codes at 10%, 50%, and 90% of the prompt. Build inputs with `python3 engine/bench/gigachat4_retrieval.py TOKENIZER_DIR build OUTPUT 131072 262144` (`jinja2` and `tokenizers` required). Run the native binary on `OUTPUT/<context>.i32` or pass `--fixtures OUTPUT --repeats 1` to the reference benchmark. Score native token IDs with `gigachat4_retrieval.py TOKENIZER_DIR score OUTPUT/<context>.json GENERATED.tokens`.
 
-For a separate speculative reference arm, append `--mtp 3` to the llama.cpp benchmark. It uses the checkpoint's bundled NextN layer and records the accepted/attempted drafts. The native non-speculative runner is unchanged.
+The native runner and the reference benchmark both accept `--mtp N` for the bundled NextN block. Native MTP is opt-in and currently requires FP16 caches; batch verification can choose different tokens from single-token decode.
 
 ### GigaChat4 on one RTX 3090
 
@@ -228,6 +228,8 @@ The short FP16 parity checkpoints (256 and 2,304 tokens) matched bit-for-bit whe
 | 256K | 261,632 | 677 s | 386 | 53.3 | 22.54 |
 
 Bundled MTP-3 in llama.cpp raised 4K retrieval decode from 103.6 to 162.3 tok/s with all 128 IDs identical. At 16K it delivered 116.4 decode and 1599 prefill tok/s (medians), with one of three complete continuations identical to non-speculative llama.cpp.
+
+Native MTP-3 on the same 4K retrieval prompt measured 2455 prefill and 147.6 decode tok/s against 2574 and 100.2 with MTP off. Both returned the same answer (including the first EOS); 69 of 128 forced output IDs matched before the first divergence.
 
 <a id="guides"></a>
 <a id="how-fast-is-it"></a>

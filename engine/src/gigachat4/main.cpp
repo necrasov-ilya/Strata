@@ -1,4 +1,5 @@
 #include "expert_bank.hpp"
+#include "mtp.hpp"
 #include "trunk.hpp"
 
 #include "ggml-alloc.h"
@@ -8,6 +9,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -60,6 +62,7 @@ struct Options {
     int length = 0;
     int checkpoint_every = 0;
     int warmup = 0;
+    int mtp = 0;
     KvMode kv = KvMode::f16;
     KvRotation rotation = KvRotation::off;
 };
@@ -90,6 +93,7 @@ Options parse(int argc, char ** argv) {
         else if (option == "--generate") options.generate = number();
         else if (option == "--checkpoint-every") options.checkpoint_every = number();
         else if (option == "--warmup") options.warmup = number();
+        else if (option == "--mtp") options.mtp = number();
         else if (option == "--kv") {
             if (value == "f16") options.kv = KvMode::f16;
             else if (value == "q8_0") options.kv = KvMode::q8_0;
@@ -111,6 +115,10 @@ Options parse(int argc, char ** argv) {
     }
     if (options.checkpoint_every && (options.logits.empty() || options.checkpoint_every % options.batch)) {
         throw std::runtime_error("--checkpoint-every requires --dump-logits and a multiple of --batch");
+    }
+    if (options.mtp && (options.mtp > 7 || options.batch <= options.mtp ||
+                        options.kv != KvMode::f16 || options.expert_cache_mib)) {
+        throw std::runtime_error("--mtp requires 1–7 drafts, a larger batch, FP16 and no expert bank");
     }
     return options;
 }
@@ -136,20 +144,204 @@ std::vector<Token> load_tokens(const Options & options, uint32_t vocab_size) {
     return tokens;
 }
 
+Token greedy(std::span<const float> logits) {
+    return static_cast<Token>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+}
+
+void copy_cuda(ggml_backend_t gpu, ggml_tensor * dst, size_t doff, const ggml_tensor * src, size_t soff, size_t size) {
+    if (!size) return;
+    const auto bytes = [size](const ggml_tensor * t, size_t offset) {
+        GGML_ASSERT(ggml_is_contiguous(t) && offset <= ggml_nbytes(t) && size <= ggml_nbytes(t) - offset);
+        ggml_tensor view{};
+        view.type = GGML_TYPE_I8;
+        view.data = static_cast<char *>(t->data) + offset;
+        view.buffer = t->view_src ? t->view_src->buffer : t->buffer;
+        view.ne[0] = size;
+        view.nb[0] = 1;
+        for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
+            view.ne[dim] = 1;
+            view.nb[dim] = size;
+        }
+        return view;
+    };
+    auto from = bytes(src, soff);
+    auto to = bytes(dst, doff);
+    ggml_backend_tensor_copy_async(gpu, gpu, &from, &to);
+}
+
+struct CausalInputs {
+    ggml_tensor * ids = nullptr;
+    ggml_tensor * pos = nullptr;
+    ggml_tensor * mask = nullptr;
+    std::vector<Token> positions;
+    std::vector<ggml_fp16_t> cells;
+
+    void build(ggml_context * ctx, ggml_backend_sched_t sched, ggml_backend_t gpu, int64_t count, int64_t width) {
+        ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, count);
+        pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, count);
+        mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, width, count);
+        ggml_set_input(ids);
+        ggml_set_input(pos);
+        ggml_set_input(mask);
+        ggml_backend_sched_set_tensor_backend(sched, mask, gpu);
+        ggml_backend_sched_set_tensor_backend(sched, pos, gpu);
+        // The single-row graph can keep the old mask, appending just one cell.
+        ggml_set_output(mask);
+    }
+
+    void set(std::span<const Token> tokens, int64_t start, bool extend_mask, bool attention = true) {
+        ggml_backend_tensor_set(ids, tokens.data(), 0, tokens.size_bytes());
+        const auto count = tokens.size();
+        if (extend_mask) {
+            const ggml_fp16_t visible = 0;
+            ggml_backend_tensor_set(mask, &visible, start * sizeof(visible), sizeof(visible));
+        } else if (attention) {
+            const auto width = size_t(mask->ne[0]);
+            cells.resize(width * count);
+            for (size_t row = 0; row < count; ++row) {
+                const auto active = size_t(start) + row + 1;
+                auto * base = cells.data() + row * width;
+                std::fill_n(base, active, 0);
+                std::fill_n(base + active, width - active, 0xfc00); // FP16 negative infinity
+            }
+            ggml_backend_tensor_set(mask, cells.data(), 0, cells.size() * sizeof(cells[0]));
+        }
+        positions.resize(count);
+        for (size_t row = 0; row < count; ++row) positions[row] = static_cast<Token>(start + row);
+        ggml_backend_tensor_set(pos, positions.data(), 0, count * sizeof(positions[0]));
+    }
+};
+
+class MtpDecoder {
+    static constexpr size_t nodes = 1024;
+public:
+    MtpDecoder(ggml_backend_t gpu, ggml_backend_t cpu, const Geometry & g, const Layer & layer,
+               MtpWeights weights, MlaState state, ggml_tensor * pending, ggml_tensor * chain)
+        : gpu_(gpu), g_(g), layer_(layer), weights_(weights), state_(state), pending_(pending), chain_(chain),
+          ctx_(context(nodes, ggml_graph_overhead_custom(nodes, false))), scheduler_(nullptr, ggml_backend_sched_free) {
+        ggml_backend_t backends[]{gpu, cpu};
+        scheduler_.reset(ggml_backend_sched_new(backends, nullptr, 2, nodes, false, false));
+        if (!ctx_ || !scheduler_) throw std::runtime_error("could not initialize MTP scheduler");
+    }
+
+    void reset() {
+        graph_ = nullptr;
+        mask_end_ = -1;
+    }
+
+    void observe(std::span<const Token> tokens, int64_t start, const ggml_tensor * target_hidden) {
+        prepare(tokens.size(), start, false);
+        // The cache-only graph has no attention mask consumer or allocation.
+        inputs_.set(tokens, start, false, false);
+        const auto row_size = ggml_nbytes(pending_);
+        const auto shift = (tokens.size() - 1) * row_size;
+        // NextN pairs token i with the target's hidden row i-1.
+        copy_cuda(gpu_, input_hidden_, 0, pending_, 0, row_size);
+        copy_cuda(gpu_, input_hidden_, row_size, target_hidden, 0, shift);
+        copy_cuda(gpu_, pending_, 0, target_hidden, shift, row_size);
+        run_graph();
+    }
+
+    void propose(Token anchor, int64_t start, std::span<Token> drafts) {
+        auto * hidden = pending_;
+        const auto row_size = ggml_nbytes(pending_);
+        for (size_t i = 0; i < drafts.size(); ++i) {
+            const auto position = start + int64_t(i);
+            const bool reused = prepare(1, position, true);
+            inputs_.set(std::span<const Token>(&anchor, 1), position, reused && mask_end_ == position - 1);
+            mask_end_ = position;
+            copy_cuda(gpu_, input_hidden_, 0, hidden, 0, row_size);
+            run_graph();
+            ggml_backend_tensor_get(pick_, &anchor, 0, sizeof(anchor));
+            drafts[i] = anchor;
+            if (i + 1 < drafts.size()) {
+                copy_cuda(gpu_, chain_, 0, result_.hidden, 0, row_size);
+                hidden = chain_;
+            }
+        }
+    }
+
+private:
+    struct Shape {
+        int64_t count, width;
+        bool sparse, logits;
+        bool operator==(const Shape &) const = default;
+    };
+
+    bool prepare(int64_t count, int64_t position, bool logits) {
+        const Shape shape{count, round_kv(position + count),
+                          layer_.indexer && position + count > g_.indexer_top_k, logits};
+        if (graph_ && shape_ == shape) return true;
+        auto * ctx = ctx_.get();
+        auto * sched = scheduler_.get();
+        ggml_backend_sched_reset(sched);
+        ggml_reset(ctx);
+        graph_ = ggml_new_graph_custom(ctx, nodes, false);
+        inputs_.build(ctx, sched, gpu_, count, shape.width);
+        input_hidden_ = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g_.embedding_length, count);
+        ggml_set_input(input_hidden_);
+        ggml_backend_sched_set_tensor_backend(sched, input_hidden_, gpu_);
+        auto * row = logits ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        if (row) {
+            ggml_set_input(row);
+            ggml_set_output(row);
+        }
+        result_ = build_mtp(ctx, graph_, g_, layer_, weights_, state_, inputs_.ids, input_hidden_,
+                            inputs_.pos, position, inputs_.mask, row);
+        pick_ = nullptr;
+        if (result_.logits) {
+            pick_ = ggml_argmax(ctx, result_.logits);
+            ggml_set_output(pick_);
+            ggml_build_forward_expand(graph_, pick_);
+        }
+        if (!ggml_backend_sched_alloc_graph(sched, graph_)) throw std::runtime_error("could not allocate MTP graph");
+        if (row) {
+            const Token last = static_cast<Token>(count - 1);
+            ggml_backend_tensor_set(row, &last, 0, sizeof(last));
+        }
+        shape_ = shape;
+        mask_end_ = -1;
+        return false;
+    }
+
+    void run_graph() {
+        if (ggml_backend_sched_graph_compute(scheduler_.get(), graph_) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("MTP graph failed");
+        }
+    }
+
+    ggml_backend_t gpu_;
+    const Geometry & g_;
+    const Layer & layer_;
+    MtpWeights weights_;
+    MlaState state_;
+    ggml_tensor * pending_;
+    ggml_tensor * chain_;
+    Context ctx_;
+    Scheduler scheduler_;
+    CausalInputs inputs_;
+    MtpResult result_{};
+    Shape shape_{};
+    ggml_cgraph * graph_ = nullptr;
+    ggml_tensor * input_hidden_ = nullptr;
+    ggml_tensor * pick_ = nullptr;
+    int64_t mask_end_ = -1;
+};
+
 class Engine {
 public:
     Engine(const Model & model, const Options & opts)
         : model_(model), geometry_(model.geometry()), capacity_(round_kv(opts.context)),
           gpu_(ggml_backend_cuda_init(opts.device), ggml_backend_free),
           cpu_(ggml_backend_cpu_init(), ggml_backend_free),
-          state_ctx_(context(model.layers().size() * 2 + 2)),
-          gpu_ctx_(context(model.tensors().size())),
-          cpu_ctx_(context(model.tensors().size())),
+          state_ctx_(context(model.layers().size() * 2 + 6)),
+          gpu_ctx_(context(model.tensors().size() + model.nextn_tensors().size())),
+          cpu_ctx_(context(model.tensors().size() + model.nextn_tensors().size())),
           graph_ctx_(context(graph_nodes, ggml_graph_overhead_custom(graph_nodes, false))),
           gpu_weights_(nullptr, ggml_backend_buffer_free), gpu_state_(nullptr, ggml_backend_buffer_free),
           scheduler_(nullptr, ggml_backend_sched_free),
-          blocks_(model.layers().size()), state_(blocks_.size()), logits_(geometry_.vocab_size),
-          positions_(opts.batch) {
+          blocks_(model.layers().size()), state_(blocks_.size()), trace_(opts.mtp ? blocks_.size() : 0),
+          logits_(size_t(geometry_.vocab_size) * (opts.mtp + 1)), max_batch_(opts.batch) {
         if (!gpu_ || !cpu_ || !state_ctx_ || !gpu_ctx_ || !cpu_ctx_ || !graph_ctx_) {
             throw std::runtime_error("could not initialize ggml");
         }
@@ -163,45 +355,63 @@ public:
 
     void clear_sequence() {
         position_ = 0;
+        verify_rows_ = 0;
+        if (draft_) draft_->reset();
         graph_ = nullptr;
         ggml_backend_buffer_clear(gpu_state_.get(), 0);
         upload_hadamard(kv_rotation_);
         upload_hadamard(index_rotation_);
     }
 
-    std::span<const float> evaluate(std::span<const Token> tokens, bool want_logits = true, bool decode = false) {
+    std::span<const float> evaluate(std::span<const Token> tokens, bool want_logits = true, bool decode = false,
+                                    bool verify = false) {
         const int64_t count = tokens.size();
         const int64_t kv_used = round_kv(position_ + count);
-        if (!count || kv_used > capacity_ || count > int64_t(positions_.size())) {
+        if (!count || kv_used > capacity_ || count > max_batch_ || verify_rows_ || (verify && (!draft_ || count < 2))) {
             throw std::runtime_error("batch exceeds allocated context");
         }
         const bool sparse = geometry_.indexer_top_k && position_ + count > geometry_.indexer_top_k;
-        const GraphShape shape{count, kv_used, sparse, want_logits, decode && expert_bank_ && expert_bank_->bytes()};
+        const GraphShape shape{count, kv_used, sparse, want_logits, verify, decode && expert_bank_ && expert_bank_->bytes()};
         const bool reused = graph_ && graph_shape_ == shape;
         if (!reused) prepare(shape);
-        ggml_backend_tensor_set(input_ids_, tokens.data(), 0, tokens.size_bytes());
-        if (reused && count == 1) {
-            // Only the newly appended position changes visibility in a decode row.
-            const ggml_fp16_t visible = 0;
-            ggml_backend_tensor_set(input_mask_, &visible, position_ * sizeof(visible), sizeof(visible));
-        } else {
-            mask_.resize(kv_used * count);
-            for (int64_t row = 0; row < count; ++row) {
-                auto * base = mask_.data() + row * kv_used;
-                const auto active = position_ + row + 1;
-                std::fill_n(base, active, 0);
-                std::fill_n(base + active, kv_used - active, 0xfc00); // FP16 negative infinity
-            }
-            ggml_backend_tensor_set(input_mask_, mask_.data(), 0, mask_.size() * sizeof(ggml_fp16_t));
-        }
-        for (int64_t row = 0; row < count; ++row) positions_[row] = static_cast<int32_t>(position_ + row);
-        ggml_backend_tensor_set(input_pos_, positions_.data(), 0, count * sizeof(int32_t));
+        inputs_.set(tokens, position_, reused && count == 1);
         if (ggml_backend_sched_graph_compute(scheduler_.get(), graph_) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("inference graph failed");
         }
-        if (output_) ggml_backend_tensor_get(output_, logits_.data(), 0, logits_.size() * sizeof(float));
-        position_ += count;
-        return output_ ? std::span<const float>(logits_) : std::span<const float>();
+        const auto n_logits = output_.logits ? size_t(ggml_nelements(output_.logits)) : 0;
+        if (n_logits) ggml_backend_tensor_get(output_.logits, logits_.data(), 0, n_logits * sizeof(float));
+        if (verify) {
+            verify_rows_ = count;
+        } else {
+            if (draft_) draft_->observe(tokens, position_, output_.hidden);
+            position_ += count;
+        }
+        return std::span<const float>(logits_).first(n_logits);
+    }
+
+    void propose(Token anchor, std::span<Token> drafts) {
+        GGML_ASSERT(draft_ && !verify_rows_);
+        draft_->propose(anchor, position_, drafts);
+    }
+
+    void commit(std::span<const Token> accepted) {
+        const auto keep = int64_t(accepted.size());
+        GGML_ASSERT(draft_ && keep > 0 && keep <= verify_rows_);
+        const auto out_stride = ggml_row_size(GGML_TYPE_F32, geometry_.ssm_inner_size);
+        for (size_t i = 0; i < state_.size(); ++i) {
+            const auto & s = state_[i];
+            if (!s.recurrence) continue;
+            const auto & t = trace_[i];
+            const size_t state_bytes = ggml_nbytes(s.recurrence);
+            const size_t conv_bytes = ggml_nbytes(s.conv);
+            // GGML writes recurrent snapshots newest first; convolution uses input order.
+            copy_cuda(gpu_.get(), s.recurrence, 0, t.combined,
+                      verify_rows_ * out_stride + (verify_rows_ - keep) * state_bytes, state_bytes);
+            copy_cuda(gpu_.get(), s.conv, 0, t.convolution, (keep - 1) * conv_bytes, conv_bytes);
+        }
+        draft_->observe(accepted, position_, output_.hidden);
+        position_ += keep;
+        verify_rows_ = 0;
     }
 
     size_t workspace_mib() const {
@@ -218,6 +428,7 @@ private:
         int64_t kv_used;
         bool sparse;
         bool want_logits;
+        bool verify;
         bool cached_experts;
         bool operator==(const GraphShape &) const = default;
     };
@@ -228,25 +439,22 @@ private:
         ggml_backend_sched_reset(sched);
         ggml_reset(ctx);
         graph_ = ggml_new_graph_custom(ctx, graph_nodes, false);
-        input_ids_ = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, shape.batch);
-        input_pos_ = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, shape.batch);
-        input_mask_ = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, shape.kv_used, shape.batch);
-        auto * last = shape.want_logits && shape.batch > 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
-        ggml_set_input(input_ids_);
-        ggml_set_input(input_pos_);
-        ggml_set_input(input_mask_);
-        // Keep the cached mask in VRAM: decode appends one cell, not a full H2D copy.
-        ggml_backend_sched_set_tensor_backend(sched, input_mask_, gpu_.get());
-        ggml_backend_sched_set_tensor_backend(sched, input_pos_, gpu_.get());
-        // Decode extends the previous mask, so its storage must survive the graph.
-        ggml_set_output(input_mask_);
+        inputs_.build(ctx, sched, gpu_.get(), shape.batch, shape.kv_used);
+        auto * last = shape.want_logits && !shape.verify && shape.batch > 1 ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
         if (last) {
             ggml_set_input(last);
             ggml_set_output(last);
         }
-        output_ = build_trunk(ctx, graph_, geometry_, model_.layers(), trunk_, state_, input_ids_,
-                              input_pos_, position_, input_mask_, last, shape.want_logits,
-                              shape.cached_experts ? expert_bank_.get() : nullptr, sched);
+        output_ = build_trunk(ctx, graph_, geometry_, model_.layers(), trunk_, state_, inputs_.ids,
+                             inputs_.pos, position_, inputs_.mask, last, shape.want_logits, draft_ != nullptr,
+                             shape.verify ? std::span<GdnTrace>(trace_) : std::span<GdnTrace>(),
+                             shape.cached_experts ? expert_bank_.get() : nullptr, sched);
+        if (shape.verify) {
+            for (const auto & trace : trace_) {
+                // The CPY destinations are views of this output-only leaf.
+                if (trace.convolution) ggml_backend_sched_set_tensor_backend(sched, trace.convolution, gpu_.get());
+            }
+        }
         if (!ggml_backend_sched_alloc_graph(sched, graph_)) throw std::runtime_error("could not allocate inference graph");
         if (last) {
             const auto row = static_cast<int32_t>(shape.batch - 1);
@@ -274,6 +482,7 @@ private:
         const auto & g = geometry_;
         auto * state_ctx = state_ctx_.get();
         uint64_t persistent = 0;
+        uint64_t recurrent_state = 0;
         const ggml_type key_type = opts.kv == KvMode::f16 ? GGML_TYPE_F16 :
                                    opts.kv == KvMode::q4_0 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
         const ggml_type index_type = key_type;
@@ -298,7 +507,7 @@ private:
                 const auto channels = 2 * int64_t(g.ssm_state_size) * g.ssm_group_count + g.ssm_inner_size;
                 s.conv = ggml_new_tensor_2d(state_ctx, GGML_TYPE_F32, g.ssm_conv_kernel - 1, channels);
                 s.recurrence = ggml_new_tensor_3d(state_ctx, GGML_TYPE_F32, g.ssm_state_size, g.ssm_state_size, g.ssm_time_step_rank);
-                persistent += ggml_nbytes(s.conv) + ggml_nbytes(s.recurrence);
+                recurrent_state += ggml_nbytes(s.conv) + ggml_nbytes(s.recurrence);
             } else {
                 s.mla.kv = ggml_new_tensor_2d(state_ctx, key_type, g.key_length, capacity_);
                 s.mla.kv_rotation = kv_rotation_;
@@ -310,13 +519,28 @@ private:
                 }
             }
         }
+        persistent += recurrent_state;
+        MlaState draft_state{};
+        ggml_tensor * pending = nullptr;
+        ggml_tensor * chain = nullptr;
+        if (opts.mtp) {
+            draft_state.kv = ggml_new_tensor_2d(state_ctx, GGML_TYPE_F16, g.key_length, capacity_);
+            if (model_.nextn_layer().indexer) {
+                draft_state.index = ggml_new_tensor_2d(state_ctx, GGML_TYPE_F16, g.indexer_key_length, capacity_);
+                persistent += ggml_nbytes(draft_state.index);
+            }
+            pending = ggml_new_tensor_1d(state_ctx, GGML_TYPE_F32, g.embedding_length);
+            chain = ggml_new_tensor_1d(state_ctx, GGML_TYPE_F32, g.embedding_length);
+            persistent += ggml_nbytes(draft_state.kv) + ggml_nbytes(pending) + ggml_nbytes(chain);
+        }
         // DSA materializes one score and one mask per query/key pair. Allow
         // additional room for grouped matmuls, radix top-k and CUDA workspaces.
         const uint64_t dsa = g.indexer_top_k && capacity_ > g.indexer_top_k
                            ? uint64_t(opts.batch) * capacity_ * (sizeof(float) + sizeof(ggml_fp16_t)) : 0;
         // The mixed-precision flash kernel expands the shared K/V latent once.
         const uint64_t expanded_k = opts.kv == KvMode::f16 ? 0 : capacity_ * g.key_length * sizeof(ggml_fp16_t);
-        const uint64_t scratch = 256 * MiB + dsa + expanded_k;
+        const uint64_t draft_scratch = opts.mtp ? 64 * MiB + dsa + uint64_t(opts.mtp + 1) * recurrent_state : 0;
+        const uint64_t scratch = 256 * MiB + dsa + expanded_k + draft_scratch;
         const uint64_t reserve = uint64_t(opts.reserve_mib) * MiB + scratch + persistent;
         if (reserve >= free) throw std::runtime_error("insufficient VRAM for cache, workspace and requested headroom");
         const uint64_t budget = free - reserve;
@@ -327,6 +551,13 @@ private:
             if (tensor.routed_expert) experts[tensor.layer] += tensor.bytes;
             else if (!model_.output_tied() && tensor.info->name == "token_embd.weight") embedding = &tensor;
             else required += tensor.bytes;
+        }
+        const auto nextn = model_.nextn_tensors();
+        const auto draft_embedding = [](const Tensor & t) {
+            return std::string_view(t.info->name).ends_with(".nextn.embed_tokens.weight");
+        };
+        for (const auto & tensor : nextn) {
+            if (!draft_embedding(tensor)) required += tensor.bytes;
         }
         if (required > budget) throw std::runtime_error("insufficient VRAM for non-routed weights");
         uint64_t gpu_weights = required;
@@ -339,13 +570,12 @@ private:
         if (embedding && !host_embedding) gpu_weights += embedding->bytes;
         const auto & tensors = model_.tensors();
         std::unordered_map<std::string_view, ggml_tensor *> named;
-        named.reserve(tensors.size());
-        std::vector<ggml_tensor *> descriptors;
-        descriptors.reserve(tensors.size());
+        named.reserve(tensors.size() + nextn.size());
+        std::vector<std::pair<ggml_tensor *, const Tensor *>> uploads;
+        uploads.reserve(tensors.size() + nextn.size());
         uint64_t host_weights = 0;
-        for (const auto & tensor : tensors) {
+        auto describe = [&](const Tensor & tensor, bool host) {
             const auto & info = *tensor.info;
-            const bool host = (tensor.routed_expert && offload[tensor.layer]) || (host_embedding && &tensor == embedding);
             int64_t dims[GGML_MAX_DIMS] = {1, 1, 1, 1};
             std::copy(info.shape.begin(), info.shape.end(), dims);
             auto * descriptor = ggml_new_tensor(host ? cpu_ctx_.get() : gpu_ctx_.get(),
@@ -366,19 +596,26 @@ private:
                 host_weights += tensor.bytes;
             }
             named.emplace(info.name, descriptor);
-            descriptors.push_back(host ? nullptr : descriptor);
+            if (!host) uploads.emplace_back(descriptor, &tensor);
+        };
+        for (const auto & tensor : tensors) {
+            describe(tensor, (tensor.routed_expert && offload[tensor.layer]) || (host_embedding && &tensor == embedding));
         }
+        for (const auto & tensor : nextn) describe(tensor, draft_embedding(tensor));
         gpu_state_.reset(ggml_backend_alloc_ctx_tensors(state_ctx, gpu_.get()));
         gpu_weights_.reset(ggml_backend_alloc_ctx_tensors(gpu_ctx_.get(), gpu_.get()));
         if (!gpu_state_ || !gpu_weights_) throw std::runtime_error("could not allocate GPU weights and state");
         clear_sequence();
         ggml_backend_buffer_set_usage(gpu_weights_.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        for (size_t i = 0; i < tensors.size(); ++i) {
-            if (descriptors[i]) {
-                ggml_backend_tensor_set(descriptors[i], tensors[i].data, 0, tensors[i].bytes);
-            }
+        for (const auto & [descriptor, tensor] : uploads) {
+            ggml_backend_tensor_set(descriptor, tensor->data, 0, tensor->bytes);
         }
         bind_weights(named);
+        if (opts.mtp) {
+            const auto & layer = model_.nextn_layer();
+            draft_ = std::make_unique<MtpDecoder>(gpu_.get(), cpu_.get(), g, layer,
+                                                 bind_mtp_weights(g, layer, trunk_, named), draft_state, pending, chain);
+        }
         if (opts.expert_cache_mib) {
             const auto cache_budget = std::min(budget - gpu_weights, uint64_t(opts.expert_cache_mib) * MiB);
             expert_bank_ = std::make_unique<ExpertBank>(gpu_.get(), blocks_, model_.layers(), g.expert_count, cache_budget);
@@ -441,24 +678,24 @@ private:
     const Geometry & geometry_;
     int64_t capacity_;
     int64_t position_ = 0;
+    int64_t verify_rows_ = 0;
     Backend gpu_, cpu_;
     Context state_ctx_, gpu_ctx_, cpu_ctx_, graph_ctx_;
     Buffer gpu_weights_, gpu_state_;
     std::vector<Buffer> cpu_buffers_;
     std::unique_ptr<ExpertBank> expert_bank_;
+    std::unique_ptr<MtpDecoder> draft_;
     Scheduler scheduler_;
     std::vector<BlockWeights> blocks_;
     std::vector<BlockState> state_;
+    std::vector<GdnTrace> trace_;
     TrunkWeights trunk_{};
     std::vector<float> logits_;
-    std::vector<int32_t> positions_;
-    std::vector<ggml_fp16_t> mask_;
+    int max_batch_;
+    CausalInputs inputs_;
     GraphShape graph_shape_{};
     ggml_cgraph * graph_ = nullptr;
-    ggml_tensor * input_ids_ = nullptr;
-    ggml_tensor * input_pos_ = nullptr;
-    ggml_tensor * input_mask_ = nullptr;
-    ggml_tensor * output_ = nullptr;
+    TrunkResult output_{};
     ggml_tensor * kv_rotation_ = nullptr;
     ggml_tensor * index_rotation_ = nullptr;
 };
@@ -467,13 +704,13 @@ int run(int argc, char ** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << "strata-gigachat4 --model FILE --tokens PROMPT.i32 [--context N] [--batch N] [--gpu N]\n"
                      "                 [--threads N] [--reserve-mib N] [--expert-cache-mib N] [--warmup N]\n"
-                     "                 [--length N] [--generate N]\n"
+                     "                 [--length N] [--generate N] [--mtp N]\n"
                      "                 [--kv f16|q8_0|q4_0] [--kv-rotation off|index|all]\n"
                      "                 [--dump-logits FILE | --dump-logits PREFIX --checkpoint-every N]\n";
         return 0;
     }
     const auto options = parse(argc, argv);
-    const Model model(options.model);
+    const Model model(options.model, options.mtp != 0);
     if (uint32_t(options.context) > model.geometry().context_length) throw std::runtime_error("context exceeds model maximum");
     const auto tokens = load_tokens(options, model.geometry().vocab_size);
     if (size_t(options.warmup) > tokens.size()) throw std::runtime_error("warmup exceeds the input length");
@@ -511,11 +748,40 @@ int run(int argc, char ** argv) {
     }
     const double prompt_s = elapsed(start) - dump_s;
     start = Clock::now();
-    for (int i = 0; i < options.generate; ++i) {
-        const auto next = static_cast<Token>(std::max_element(logits.begin(), logits.end()) - logits.begin());
-        if (i) std::cout << ',';
-        std::cout << next;
-        if (i + 1 < options.generate) logits = engine.evaluate(std::span<const Token>(&next, 1), true, true);
+    int generated = 0;
+    size_t offered = 0, accepted = 0;
+    auto emit = [&](Token id) {
+        if (generated++) std::cout << ',';
+        std::cout << id;
+    };
+    if (options.generate) {
+        Token anchor = greedy(logits);
+        emit(anchor);
+        std::array<Token, 8> window{};
+        const size_t vocab = model.geometry().vocab_size;
+        while (generated < options.generate) {
+            const auto n = std::min(options.mtp, options.generate - generated - 1);
+            if (!n) {
+                anchor = greedy(engine.evaluate(std::span<const Token>(&anchor, 1), true, true));
+                emit(anchor);
+                continue;
+            }
+            window[0] = anchor;
+            const auto tokens_to_verify = std::span(window).first(n + 1);
+            engine.propose(anchor, tokens_to_verify.subspan(1));
+            offered += n;
+            const auto rows = engine.evaluate(tokens_to_verify, true, true, true);
+            size_t keep = 1;
+            for (;;) {
+                anchor = greedy(rows.subspan((keep - 1) * vocab, vocab));
+                if (keep == tokens_to_verify.size() || anchor != tokens_to_verify[keep]) break;
+                emit(anchor);
+                ++keep;
+            }
+            engine.commit(tokens_to_verify.first(keep));
+            accepted += keep - 1;
+            emit(anchor);
+        }
     }
     const double decode_s = elapsed(start);
     std::cout << '\n';
@@ -526,6 +792,7 @@ int run(int argc, char ** argv) {
     std::cerr << '\n';
     std::cerr << "graph_gpu_mib=" << engine.workspace_mib() << '\n';
     engine.log_expert_bank();
+    if (options.mtp) std::cerr << "mtp_draft_generated=" << offered << " mtp_draft_accepted=" << accepted << '\n';
     return 0;
 }
 

@@ -62,11 +62,26 @@ struct TrunkWeights {
     std::span<const BlockWeights> blocks;
 };
 
-// Positions and mask are built by the caller for one causal stream. out_row is
-// a one-element I32 input to emit one row. A state-only batch returns null.
-ggml_tensor * build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry & geometry,
+struct GdnTrace {
+    ggml_tensor * convolution = nullptr; // chronological snapshots of the convolution history
+    ggml_tensor * combined = nullptr;    // attention output, then recurrent snapshots (newest first)
+};
+
+struct TrunkResult {
+    ggml_tensor * logits = nullptr;
+    ggml_tensor * hidden = nullptr;
+};
+
+ggml_tensor * build_gated_norm(ggml_context * ctx, ggml_tensor * x, const GatedNormWeights & w, float eps);
+ggml_tensor * build_dense_ffn(ggml_context * ctx, ggml_tensor * x, const FeedForwardWeights & w, float limit);
+ggml_tensor * build_lm_head(ggml_context * ctx, ggml_tensor * x, ggml_tensor * weight, float cap);
+MlaConfig make_mla_config(const Geometry & geometry, const Layer & layer);
+
+// A nonempty trace span defers recurrent state updates until the caller commits
+// an accepted prefix. MLA writes are still position-indexed and causal.
+TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry & geometry,
     std::span<const Layer> layers, const TrunkWeights & weights, std::span<const BlockState> state,
     ggml_tensor * tokens, ggml_tensor * positions, int64_t start, ggml_tensor * mask, ggml_tensor * out_row,
-    bool want_logits, ExpertBank * expert_bank, ggml_backend_sched * sched);
+    bool want_logits, bool want_hidden, std::span<GdnTrace> trace, ExpertBank * expert_bank, ggml_backend_sched * sched);
 
 } // namespace strata::gigachat4

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -78,7 +79,7 @@ struct Tensor {
 
 class Model {
 public:
-    explicit Model(const std::string& path);
+    explicit Model(const std::string& path, bool load_nextn = false);
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
     Model(Model&&) = delete;
@@ -88,6 +89,10 @@ public:
     const std::vector<Layer>& layers() const { return layers_; }
     // Views into this Model's GGUF mappings, valid for its lifetime. NextN weights are not included.
     const std::vector<Tensor>& tensors() const { return tensors_; }
+    // Empty unless opted in; absent optional weights use the corresponding trunk views.
+    std::span<const Tensor> nextn_tensors() const { return nextn_tensors_; }
+    // Throws if the NextN block was not loaded.
+    const Layer& nextn_layer() const;
     const GgufModel& gguf() const { return gguf_; }
     // When true the graph uses token_embd.weight in place of output.weight; there is no duplicate view.
     bool output_tied() const { return output_tied_; }
@@ -97,6 +102,8 @@ private:
     Geometry geometry_;
     std::vector<Layer> layers_;
     std::vector<Tensor> tensors_;
+    Layer nextn_layer_;
+    std::vector<Tensor> nextn_tensors_;
     bool output_tied_ = false;
 };
 

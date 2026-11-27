@@ -13,8 +13,8 @@ struct BlockWeights;
 struct FeedForwardWeights;
 struct Layer;
 
-// Single-stream decode cache. The GPU and mapped weights must outlive the bank;
-// the attached scheduler and graphs using the bank must finish and be freed first.
+// Single-stream decode cache. The GPU and mapped weights must outlive the bank.
+// Finish graph work and free the attached scheduler before destroying the bank.
 class ExpertBank {
 public:
     ExpertBank(ggml_backend_t gpu, std::span<const BlockWeights> blocks, std::span<const Layer> layers,

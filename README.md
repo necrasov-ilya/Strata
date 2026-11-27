@@ -186,7 +186,7 @@ The single-stream CUDA runner reuses the scheduled graph inside each 256-row cac
 
 Prefill chunks that do not need logits update the final layer's cache without projecting a vocabulary row. Untied input embeddings stay memory-mapped on the CPU when GPU room is needed for routed experts.
 
-`--expert-cache-mib N` enables an experimental decode-only GPU cache for experts in CPU-resident layers. It uses spare VRAM after whole layers are placed, up to `N` MiB, without changing routing or quantization. Prefill continues to use the original placements; the runner logs cache hits, misses and uploaded bytes.
+`--expert-cache-mib N` uses spare VRAM for an experimental decode-only GPU expert bank. The runner logs hits, misses and uploaded bytes.
 
 Replay archived prompts with `python3 engine/bench/gigachat4_native.py NATIVE OUTPUT REFERENCE_VARIANT [REFERENCE_VARIANT ...] --warmup 256`. Prompts and cache precision match the archived run; output IDs, paired speeds, placement logs and sampled VRAM are recorded separately for each seed.
 
@@ -203,6 +203,31 @@ engine/bench/gigachat4_parity.py ref-2304.f32 native-2304.f32 --max-kl 0.0001
 ```
 
 With `--dump-logits PREFIX --checkpoint-every N`, the runner also saves `PREFIX-<prompt_tokens>.f32` at each interval and at the final token. `N` must be a multiple of `--batch`. Use the same checkpoints and token IDs for both engines.
+
+Long-context retrieval uses three distinct codes at 10%, 50%, and 90% of the prompt. Build inputs with `python3 engine/bench/gigachat4_retrieval.py TOKENIZER_DIR build OUTPUT 131072 262144` (`jinja2` and `tokenizers` required). Run the native binary on `OUTPUT/<context>.i32` or pass `--fixtures OUTPUT --repeats 1` to the reference benchmark. Score native token IDs with `gigachat4_retrieval.py TOKENIZER_DIR score OUTPUT/<context>.json GENERATED.tokens`.
+
+For a separate speculative reference arm, append `--mtp 3` to the llama.cpp benchmark. It uses the checkpoint's bundled NextN layer and records the accepted/attempted drafts. The native non-speculative runner is unchanged.
+
+### GigaChat4 on one RTX 3090
+
+Mixed20 GGUF, FP16 cache, 256-token microbatches, 1 GiB target headroom. Three paired prompts per context, each filling the window minus 512 tokens, with 128 greedy output tokens. Throughput is the median of each engine's timing; peak VRAM is whole-device usage sampled every 250 ms. Strata at `022475d`, llama.cpp at `0541e50`.
+
+| Context | Prefill: llama.cpp → Strata (tok/s) | Decode: llama.cpp → Strata (tok/s) | Peak VRAM: llama.cpp → Strata (GiB) |
+| --- | ---: | ---: | ---: |
+| 16K | 1934 → 2266 | 101.3 → 108.4 | 22.55 → 22.27 |
+| 32K | 1849 → 2018 | 109.0 → 112.3 | 22.76 → 22.47 |
+| 64K | 1491 → 1204 | 97.3 → 98.7 | 22.52 → 22.32 |
+
+At 64K Strata offloaded 560 MiB of routed weights. Moving just one expert projection back to CUDA did not improve same-seed prefill (1211 → 1213 tok/s) and reduced decode (98.7 → 89.1); that placement was dropped.
+
+The short FP16 parity checkpoints (256 and 2,304 tokens) matched bit-for-bit when all experts used CUDA. The 16K–64K runs did not produce identical complete greedy continuations across engines. On the separate Russian retrieval fixture, Strata recovered all three codes at both 128K and 256K:
+
+| Context | Prompt tokens | Prefill time | Prefill (tok/s) | Decode (tok/s) | Peak VRAM (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128K | 130,560 | 173 s | 754 | 75.6 | 22.29 |
+| 256K | 261,632 | 677 s | 386 | 53.3 | 22.54 |
+
+Bundled MTP-3 in llama.cpp raised 4K retrieval decode from 103.6 to 162.3 tok/s with all 128 IDs identical. At 16K it delivered 116.4 decode and 1599 prefill tok/s (medians), with one of three complete continuations identical to non-speculative llama.cpp.
 
 <a id="guides"></a>
 <a id="how-fast-is-it"></a>

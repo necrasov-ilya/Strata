@@ -41,14 +41,14 @@ def prompts(url, length, repeats):
         yield seed, ids[:prefix_length] + ending
 
 
-def stream(url, tokens, count):
+def stream(url, tokens, count, timeout=300):
     start = monotonic()
     first = None
     completion = []
     timings = None
     with request(url, '/completion', {'prompt': tokens, 'stream': True, 'cache_prompt': False,
                                       'ignore_eos': True, 'return_tokens': True, 'n_predict': count,
-                                      'temperature': 0, 'seed': 902}) as response:
+                                      'temperature': 0, 'seed': 902}, timeout=timeout) as response:
         for line in response:
             if not line.startswith(b'data: ') or line.strip() == b'data: [DONE]':
                 continue
@@ -107,7 +107,8 @@ def read_memory(log, samples, context):
 
 
 def run(args, model, context, cache):
-    root = args.output / f'{model.stem}-{context}-{cache}'
+    arm = f'-mtp{args.mtp}' if args.mtp else ''
+    root = args.output / f'{model.stem}-{context}-{cache}{arm}'
     root.mkdir()
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -118,14 +119,25 @@ def run(args, model, context, cache):
     command = [str(args.server), '-m', str(model), '--load-mode', 'none', '--host', '127.0.0.1', '--port', port,
                '--fit', 'on', '--fit-target', '1024', '--fit-ctx', str(context), '-c', str(context),
                '-b', '1024', '-ub', '256', '-t', '12', '-tb', '12', '-fa', 'on', '-ctk', cache, '-ctv', cache,
-               '-np', '1', '--spec-type', 'none', '-lv', '4']
+               '-np', '1', '--spec-type', 'draft-mtp' if args.mtp else 'none', '-lv', '4']
+    if args.mtp:
+        command += ['--spec-draft-n-max', str(args.mtp)]
     monitor = ['nvidia-smi', '-i', '0', '--query-gpu=timestamp,memory.used', '--format=csv,noheader,nounits', '-lms', '250']
     rows = []
     with process(monitor, samples), process(command, log) as server:
         wait_for_server(url, server, log)
         print(f'{root.name}: ready', flush=True)
-        for seed, tokens in prompts(url, context - 512, args.repeats):
-            row = stream(url, tokens, args.generated)
+        if args.fixtures:
+            raw = (args.fixtures / f'{context}.i32').read_bytes()
+            if len(raw) != 4 * (context - 512):
+                raise ValueError(f'{context}: expected exactly {context - 512} input tokens')
+            tokens = struct.unpack(f'<{len(raw) // 4}i', raw)
+            stream(url, tokens[:256], min(args.generated, 16))
+            inputs = [(205, tokens)]
+        else:
+            inputs = prompts(url, context - 512, args.repeats)
+        for seed, tokens in inputs:
+            row = stream(url, tokens, args.generated, args.request_timeout)
             if seed == 204:
                 continue
             (root / f'prompt-{seed}.i32').write_bytes(struct.pack(f'<{len(tokens)}i', *tokens))
@@ -133,8 +145,16 @@ def run(args, model, context, cache):
             print(f'{root.name}: seed {seed}, {row["first_text_s"]:.2f}s first text, '
                   f'{row["predicted_per_second"]:.2f} tok/s decode', flush=True)
     memory = read_memory(log, samples, context)
+    if args.mtp:
+        drafts = re.findall(r'draft acceptance = [\d.]+ \(\s*(\d+) accepted /\s*(\d+) generated\), mean len =\s*([\d.]+)',
+                            log.read_text())
+        if len(drafts) not in (len(rows), len(rows) + 1):
+            raise ValueError(f'{log}: missing speculative acceptance measurements')
+        for row, (accepted, drafted, mean_length) in zip(rows, drafts[-len(rows):]):
+            row.update(draft_accepted=int(accepted), draft_generated=int(drafted), draft_mean_length=float(mean_length))
+            print(f'{root.name}: seed {row["seed"]}, accepted {accepted}/{drafted}, mean block {mean_length}', flush=True)
     result = {'model': str(model), 'model_bytes': model.stat().st_size, 'context': context,
-              'cache_requested': cache, 'command': command, **memory, 'requests': rows}
+              'cache_requested': cache, 'mtp': args.mtp, 'command': command, **memory, 'requests': rows}
     (root / 'metrics.json').write_text(json.dumps(result, indent=2) + '\n')
 
 
@@ -147,9 +167,16 @@ def main():
     p.add_argument('--cache', nargs='+', choices=('f16', 'q8_0', 'q4_0'), default=['q8_0'])
     p.add_argument('--repeats', type=int, default=3)
     p.add_argument('--generated', type=int, default=128)
+    p.add_argument('--mtp', type=int, default=0, help='benchmark bundled NextN with up to N proposed tokens (0 disables)')
+    p.add_argument('--fixtures', type=Path, help='replay one exact <context>.i32 fixture per context')
+    p.add_argument('--request-timeout', type=float, default=300, help='request read timeout in seconds')
     args = p.parse_args()
-    if args.repeats < 1 or not 1 <= args.generated <= 512 or min(args.contexts) < 1024:
-        p.error('require repeats >= 1, 1–512 generated tokens and contexts >= 1024')
+    if args.repeats < 1 or not 1 <= args.generated <= 512 or min(args.contexts) < 1024 or args.request_timeout <= 0:
+        p.error('require repeats >= 1, 1–512 generated tokens, contexts >= 1024 and positive request timeout')
+    if args.fixtures and args.repeats != 1:
+        p.error('--fixtures is a single exact request per variant; use --repeats 1')
+    if not 0 <= args.mtp <= 7:
+        p.error('--mtp must be between 0 and 7')
     args.output.mkdir(parents=True, exist_ok=True)
     for context in args.contexts:
         for model in args.models:

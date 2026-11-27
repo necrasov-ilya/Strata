@@ -180,6 +180,8 @@ engine/build/gigachat4/strata-gigachat4 --model model.gguf --tokens prompt-205.i
 
 The target reads one little-endian int32 token stream and writes comma-separated greedy output token IDs. `--dump-logits` saves the full final prompt row. It uses FP16 compressed MLA and index caches and preserves the checkpoint's weight formats.
 
+The single-stream CUDA runner reuses the scheduled graph inside each 256-row cache tile. The sparse indexer and mask still select the checkpoint's original causal top-k; no attention window is substituted.
+
 To compare final prompt logits against llama.cpp on the same token IDs:
 
 ```bash

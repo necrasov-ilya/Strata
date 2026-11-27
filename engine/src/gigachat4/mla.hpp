@@ -63,7 +63,7 @@ struct MlaState {
 };
 
 // Appends a single sequence to rows [start, start + batch) and returns [n_embd, batch].
-// `positions` is I32 [batch]. `mask` is contiguous F16 or F32 [padded_context, batch],
+// `positions` is I32 [batch] with the physical append rows. `mask` is contiguous F16 or F32 [padded_context, batch],
 // with padded_context = round_up(start + batch, mla_flash_kv_alignment), and -inf for
 // masked/padded cells. The caller must zero-initialize the cache backing that padding.
 // Cache writes are expanded into `graph` here; the caller expands the returned output.

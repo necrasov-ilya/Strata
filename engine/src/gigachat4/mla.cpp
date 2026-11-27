@@ -43,16 +43,15 @@ bool is_cache(const ggml_tensor * cache, std::int64_t width) {
 }
 
 void append_cache(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * cache,
-                  ggml_tensor * src, std::int64_t start) {
+                  ggml_tensor * src, ggml_tensor * positions) {
     const auto width = cache->ne[0];
     auto * rows = ggml_reshape_2d(ctx, src, width, ggml_nelements(src) / width);
-    auto * dst = ggml_view_2d(ctx, cache, width, rows->ne[1], cache->nb[1], start * cache->nb[1]);
-    ggml_build_forward_expand(graph, ggml_cpy(ctx, rows, dst));
+    ggml_build_forward_expand(graph, ggml_set_rows(ctx, cache, rows, positions));
 }
 
 ggml_tensor * select_mask(ggml_context * ctx, const MlaConfig & c, const MlaWeights & w,
                           ggml_tensor * cur, ggml_tensor * qr, ggml_tensor * index,
-                          ggml_tensor * positions, std::int64_t active, ggml_tensor * mask) {
+                          ggml_tensor * positions, ggml_tensor * mask) {
     const auto batch = cur->ne[1];
     auto * q = ggml_mul_mat(ctx, w.indexer_attn_q_b, qr);
     q = ggml_reshape_3d(ctx, q, c.indexer_head_size, c.indexer_n_head, batch);
@@ -61,23 +60,12 @@ ggml_tensor * select_mask(ggml_context * ctx, const MlaConfig & c, const MlaWeig
     auto * weights = ggml_mul_mat(ctx, w.indexer_proj, cur);
     weights = ggml_scale(ctx, weights, 1.0f / std::sqrt(static_cast<float>(c.indexer_head_size * c.indexer_n_head)));
 
-    // Only written keys participate in selection. Keep the original mask's row stride,
-    // so the indexer can consume the active prefix without copying each row.
-    auto * active_mask = ggml_view_2d(ctx, mask, active, batch, mask->nb[1], 0);
-    auto * k = ggml_view_3d(ctx, index, c.indexer_head_size, 1, active, index->nb[1], index->nb[1], 0);
-    auto * scores = ggml_lightning_indexer(ctx, q, k, weights, active_mask);
+    // Padding and future keys have -inf scores. Keeping the tile width fixed lets
+    // the same graph append at a new position without changing any tensor extents.
+    auto * k = ggml_view_3d(ctx, index, c.indexer_head_size, 1, mask->ne[0], index->nb[1], index->nb[1], 0);
+    auto * scores = ggml_lightning_indexer(ctx, q, k, weights, mask);
     auto * top_k = ggml_top_k(ctx, scores, c.indexer_top_k);
-
-    // Treat each key as a scalar row of the mask so each query can scatter its own top-k.
-    // The causal mask must also be applied after the scatter: early queries can select
-    // entries with -inf scores when they have fewer than top-k visible keys.
-    auto * selected = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 1, mask->ne[0], batch);
-    selected = ggml_fill_inplace(ctx, selected, -std::numeric_limits<float>::infinity());
-    auto * zeros = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 1, c.indexer_top_k, batch);
-    zeros = ggml_fill_inplace(ctx, zeros, 0.0f);
-    selected = ggml_set_rows(ctx, selected, zeros, top_k);
-    selected = ggml_reshape_2d(ctx, selected, mask->ne[0], batch);
-    return ggml_add_inplace(ctx, selected, mask);
+    return ggml_top_k_mask(ctx, mask, top_k, nullptr, nullptr, nullptr);
 }
 
 } // namespace
@@ -127,18 +115,18 @@ ggml_tensor * build_mla(ggml_context * ctx, ggml_cgraph * graph, const MlaConfig
     auto * k_cur = ggml_concat(ctx, ggml_reshape_3d(ctx, kv_latent, c.n_kv_lora, 1, batch), k_pe, 0);
 
     // cache read views do not depend on the writes in ggml, so expand the writes first.
-    append_cache(ctx, graph, state.kv, k_cur, start);
+    append_cache(ctx, graph, state.kv, k_cur, positions);
     const bool has_index = w.indexer_attn_q_b != nullptr;
     if (has_index) {
         GGML_ASSERT(c.indexer_top_k > 0 && c.indexer_head_size >= c.n_rot && c.indexer_n_head > 0);
-        GGML_ASSERT(is_cache(state.index, c.indexer_head_size) && active <= state.index->ne[1]);
+        GGML_ASSERT(is_cache(state.index, c.indexer_head_size) && padded <= state.index->ne[1]);
         auto * ik = ggml_mul_mat(ctx, w.indexer_attn_k, cur);
         ik = ggml_mul(ctx, ggml_rms_norm(ctx, ik, 1e-6f), w.indexer_k_norm);
         ik = ggml_reshape_3d(ctx, ik, c.indexer_head_size, 1, batch);
         // The indexer rotates only its first n_rot elements, using the NeoX pairing
         // convention and no learned MLA frequency factors. F16 keys need no Hadamard rotation.
         ik = rope(ctx, c, ik, positions, nullptr, GGML_ROPE_TYPE_NEOX);
-        append_cache(ctx, graph, state.index, ik, start);
+        append_cache(ctx, graph, state.index, ik, positions);
     }
 
     if (mask->type != GGML_TYPE_F16) {
@@ -146,7 +134,7 @@ ggml_tensor * build_mla(ggml_context * ctx, ggml_cgraph * graph, const MlaConfig
     }
     const bool sparse = has_index && active > c.indexer_top_k;
     if (sparse) {
-        mask = select_mask(ctx, c, w, cur, qr, state.index, positions, active, mask);
+        mask = select_mask(ctx, c, w, cur, qr, state.index, positions, mask);
     }
 
     auto * k = ggml_view_2d(ctx, state.kv, kv_width, padded, state.kv->nb[1], 0);

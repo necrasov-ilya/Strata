@@ -137,42 +137,69 @@ public:
         if (!count || kv_used > capacity_ || count > int64_t(positions_.size())) {
             throw std::runtime_error("batch exceeds allocated context");
         }
+        const bool sparse = geometry_.indexer_top_k && position_ + count > geometry_.indexer_top_k;
+        const bool reused = graph_ && graph_shape_.batch == count && graph_shape_.kv_used == kv_used &&
+                            graph_shape_.sparse == sparse;
+        if (!reused) prepare({count, kv_used, sparse});
+        ggml_backend_tensor_set(input_ids_, tokens.data(), 0, tokens.size_bytes());
+        if (reused && count == 1) {
+            // Only the newly appended position changes visibility in a decode row.
+            const ggml_fp16_t visible = 0;
+            ggml_backend_tensor_set(input_mask_, &visible, position_ * sizeof(visible), sizeof(visible));
+        } else {
+            mask_.resize(kv_used * count);
+            for (int64_t row = 0; row < count; ++row) {
+                auto * base = mask_.data() + row * kv_used;
+                const auto active = position_ + row + 1;
+                std::fill_n(base, active, 0);
+                std::fill_n(base + active, kv_used - active, 0xfc00); // FP16 negative infinity
+            }
+            ggml_backend_tensor_set(input_mask_, mask_.data(), 0, mask_.size() * sizeof(ggml_fp16_t));
+        }
+        for (int64_t row = 0; row < count; ++row) positions_[row] = static_cast<int32_t>(position_ + row);
+        ggml_backend_tensor_set(input_pos_, positions_.data(), 0, count * sizeof(int32_t));
+        if (ggml_backend_sched_graph_compute(scheduler_.get(), graph_) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("inference graph failed");
+        }
+        ggml_backend_tensor_get(output_, logits_.data(), 0, logits_.size() * sizeof(float));
+        position_ += count;
+        return logits_;
+    }
+
+private:
+    struct GraphShape {
+        int64_t batch;
+        int64_t kv_used;
+        bool sparse;
+    };
+
+    void prepare(GraphShape shape) {
         auto * ctx = graph_ctx_.get();
         auto * sched = scheduler_.get();
         ggml_backend_sched_reset(sched);
         ggml_reset(ctx);
-        auto * graph = ggml_new_graph_custom(ctx, graph_nodes, false);
-        auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, count);
-        auto * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, count);
-        auto * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_used, count);
-        auto * last = count == 1 ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-        ggml_set_input(ids);
-        ggml_set_input(pos);
-        ggml_set_input(mask);
-        if (last) ggml_set_input(last);
-        auto * out = build_trunk(ctx, graph, geometry_, model_.layers(), trunk_, state_, ids, pos, position_, mask, last);
-        if (!ggml_backend_sched_alloc_graph(sched, graph)) throw std::runtime_error("could not allocate inference graph");
-        ggml_backend_tensor_set(ids, tokens.data(), 0, tokens.size_bytes());
-        mask_.resize(kv_used * count);
-        for (int64_t row = 0; row < count; ++row) {
-            positions_[row] = static_cast<int32_t>(position_ + row);
-            auto * base = mask_.data() + row * kv_used;
-            const auto active = position_ + row + 1;
-            std::fill_n(base, active, 0);
-            std::fill_n(base + active, kv_used - active, 0xfc00); // FP16 negative infinity
-        }
-        ggml_backend_tensor_set(pos, positions_.data(), 0, count * sizeof(int32_t));
-        ggml_backend_tensor_set(mask, mask_.data(), 0, mask_.size() * sizeof(ggml_fp16_t));
+        graph_ = ggml_new_graph_custom(ctx, graph_nodes, false);
+        input_ids_ = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, shape.batch);
+        input_pos_ = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, shape.batch);
+        input_mask_ = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, shape.kv_used, shape.batch);
+        auto * last = shape.batch == 1 ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_input(input_ids_);
+        ggml_set_input(input_pos_);
+        ggml_set_input(input_mask_);
+        // Decode extends the previous mask, so its storage must survive the graph.
+        ggml_set_output(input_mask_);
         if (last) {
-            const auto row = static_cast<int32_t>(count - 1);
+            ggml_set_input(last);
+            ggml_set_output(last);
+        }
+        output_ = build_trunk(ctx, graph_, geometry_, model_.layers(), trunk_, state_, input_ids_,
+                              input_pos_, position_, input_mask_, last);
+        if (!ggml_backend_sched_alloc_graph(sched, graph_)) throw std::runtime_error("could not allocate inference graph");
+        if (last) {
+            const auto row = static_cast<int32_t>(shape.batch - 1);
             ggml_backend_tensor_set(last, &row, 0, sizeof(row));
         }
-        if (ggml_backend_sched_graph_compute(sched, graph) != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("inference graph failed");
-        }
-        ggml_backend_tensor_get(out, logits_.data(), 0, logits_.size() * sizeof(float));
-        position_ += count;
-        return logits_;
+        graph_shape_ = shape;
     }
 
     void load_weights(const Options & opts) {
@@ -326,6 +353,12 @@ public:
     std::vector<float> logits_;
     std::vector<int32_t> positions_;
     std::vector<ggml_fp16_t> mask_;
+    GraphShape graph_shape_{};
+    ggml_cgraph * graph_ = nullptr;
+    ggml_tensor * input_ids_ = nullptr;
+    ggml_tensor * input_pos_ = nullptr;
+    ggml_tensor * input_mask_ = nullptr;
+    ggml_tensor * output_ = nullptr;
 };
 
 int run(int argc, char ** argv) {

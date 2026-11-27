@@ -280,17 +280,17 @@ void read_layout(const GgufFile& file, Geometry& g, std::vector<Layer>& layers, 
     }
 }
 
-// GGUF type IDs for the two supported recipes. The small F32 weights and MLA K_B
-// (whose 128-wide rows in the 37B don't fit K blocks) have their own constraints.
-enum class Format { F32, Matrix, MlaKey, RoutedDown };
+// GGUF type IDs supported by the native graph. MLA K_B has 128-wide rows,
+// which do not fit the 256-element K and IQ3 blocks.
+enum class Format { F32, Matrix, MlaKey, Routed };
 
 bool allowed_type(uint32_t type, Format format) {
-    constexpr uint32_t f32 = 0, q5_0 = 6, q8_0 = 8, q3_k = 11, q4_k = 12, q6_k = 14;
+    constexpr uint32_t f32 = 0, q5_0 = 6, q8_0 = 8, q3_k = 11, q4_k = 12, q6_k = 14, iq3_xxs = 18;
     switch (format) {
         case Format::F32:        return type == f32;
         case Format::Matrix:     return type == q4_k || type == q6_k;
         case Format::MlaKey:     return type == q5_0 || type == q8_0;
-        case Format::RoutedDown: return type == q3_k || type == q4_k || type == q6_k;
+        case Format::Routed:     return type == iq3_xxs || type == q3_k || type == q4_k || type == q6_k;
     }
     return false;
 }
@@ -434,9 +434,9 @@ Model::Model(const std::string& path, bool load_nextn) : gguf_(gguf_split_paths(
             const uint64_t n_ff = layer.expert_ffn_length;
             add("ffn_gate_inp.weight", {embd, n_expert}, Format::F32);
             add("exp_probs_b.bias", {n_expert}, Format::F32);
-            add("ffn_gate_exps.weight", {embd, n_ff, n_expert}, Format::Matrix, true);
-            add("ffn_up_exps.weight", {embd, n_ff, n_expert}, Format::Matrix, true);
-            add("ffn_down_exps.weight", {n_ff, embd, n_expert}, Format::RoutedDown, true);
+            add("ffn_gate_exps.weight", {embd, n_ff, n_expert}, Format::Routed, true);
+            add("ffn_up_exps.weight", {embd, n_ff, n_expert}, Format::Routed, true);
+            add("ffn_down_exps.weight", {n_ff, embd, n_expert}, Format::Routed, true);
             add("ffn_gate_shexp.weight", {embd, n_shared_ff});
             add("ffn_up_shexp.weight", {embd, n_shared_ff});
             add("ffn_down_shexp.weight", {n_shared_ff, embd});

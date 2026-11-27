@@ -714,6 +714,28 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
 
+set(STRATA_GIGACHAT4_GGML "" CACHE PATH "GigaChat4 ggml source directory (contains include/ggml-cuda.h)")
+set(STRATA_GIGACHAT4_GGML_LIBS "" CACHE PATH "Shared CUDA ggml libraries built from the matching source")
+if(STRATA_GIGACHAT4_GGML OR STRATA_GIGACHAT4_GGML_LIBS)
+  if(NOT STRATA_ENABLE_CUDA OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "strata-gigachat4 needs the Linux CUDA build")
+  endif()
+  if(NOT EXISTS "${STRATA_GIGACHAT4_GGML}/include/ggml-cuda.h" OR NOT IS_DIRECTORY "${STRATA_GIGACHAT4_GGML_LIBS}")
+    message(FATAL_ERROR "Set both STRATA_GIGACHAT4_GGML and STRATA_GIGACHAT4_GGML_LIBS to a matching ggml source and CUDA build")
+  endif()
+  add_executable(strata-gigachat4 src/gigachat4/main.cpp src/gigachat4/model.cpp
+                                src/gigachat4/trunk.cpp src/gigachat4/mla.cpp)
+  target_include_directories(strata-gigachat4 PRIVATE include "${STRATA_GIGACHAT4_GGML}/include")
+  foreach(_library IN ITEMS ggml-base ggml-cpu ggml-cuda)
+    set(_shared "${STRATA_GIGACHAT4_GGML_LIBS}/lib${_library}.so")
+    if(NOT EXISTS "${_shared}")
+      message(FATAL_ERROR "strata-gigachat4 is missing ${_shared}")
+    endif()
+    target_link_libraries(strata-gigachat4 PRIVATE "${_shared}")
+  endforeach()
+  set_target_properties(strata-gigachat4 PROPERTIES BUILD_RPATH "${STRATA_GIGACHAT4_GGML_LIBS}")
+endif()
+
 strata_cpu_kernels()
 
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----

@@ -167,6 +167,31 @@ Run **`strata connect`** to see setup instructions for your tool. [Connection gu
 
 GigaChat4 reference measurements (Linux/CUDA): [`engine/bench/gigachat4_context.py`](engine/bench/gigachat4_context.py) runs the [GigaChat4 llama.cpp build at `0541e50`](https://github.com/ajpqs/test_llama.cpp/commit/0541e50e2fd463b376a3332fd891243aa5ce9c6a) against local GGUFs. It saves the exact prompt and output token IDs, request timings, weight placement, and peak VRAM for matching against another engine. Run it with `--help` for the context and cache settings.
 
+The GigaChat4 Linux/CUDA inference target uses the same pinned CUDA **ggml** libraries, without linking llama.cpp's model runtime. With `LLAMA_DIR` set to the reference checkout and `GGML_LIBS` to its build's `bin` directory:
+
+```bash
+cmake -S engine -B engine/build/gigachat4 -G Ninja \
+  -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DSTRATA_GIGACHAT4_GGML="$LLAMA_DIR/ggml" -DSTRATA_GIGACHAT4_GGML_LIBS="$GGML_LIBS"
+cmake --build engine/build/gigachat4 --target strata-gigachat4
+engine/build/gigachat4/strata-gigachat4 --model model.gguf --tokens prompt-205.i32 \
+  --context 16384 --generate 128
+```
+
+The target reads one little-endian int32 token stream and writes comma-separated greedy output token IDs. `--dump-logits` saves the full final prompt row. It uses FP16 compressed MLA and index caches and preserves the checkpoint's weight formats.
+
+To compare final prompt logits against llama.cpp on the same token IDs:
+
+```bash
+c++ -std=c++20 -O2 -I"$LLAMA_DIR/include" -I"$LLAMA_DIR/common" -I"$LLAMA_DIR/ggml/include" \
+  engine/bench/gigachat4_logits.cpp -L"$GGML_LIBS" -Wl,-rpath,"$GGML_LIBS" \
+  -lllama-common -lllama -o /tmp/gigachat4-logits
+/tmp/gigachat4-logits model.gguf prompt-205.i32 4096 ref 256 2304
+engine/build/gigachat4/strata-gigachat4 --model model.gguf --tokens prompt-205.i32 \
+  --context 4096 --length 2304 --generate 0 --dump-logits native-2304.f32
+engine/bench/gigachat4_parity.py ref-2304.f32 native-2304.f32 --max-kl 0.0001
+```
+
 <a id="guides"></a>
 <a id="how-fast-is-it"></a>
 <a id="how-does-it-work"></a>

@@ -66,6 +66,7 @@ struct Options {
     int checkpoint_every = 0;
     int warmup = 0;
     int mtp = 0;
+    bool dflash_q8 = false;
     KvMode kv = KvMode::f16;
     KvRotation rotation = KvRotation::off;
 
@@ -100,7 +101,11 @@ Options parse(int argc, char ** argv) {
         else if (option == "--warmup") options.warmup = number();
         else if (option == "--mtp") options.mtp = number();
         else if (option == "--dflash2") options.dflash2 = value;
-        else if (option == "--kv") {
+        else if (option == "--dflash2-type") {
+            if (value == "q8_0") options.dflash_q8 = true;
+            else if (value == "bf16") options.dflash_q8 = false;
+            else throw std::runtime_error("--dflash2-type must be bf16 or q8_0");
+        } else if (option == "--kv") {
             if (value == "f16") options.kv = KvMode::f16;
             else if (value == "q8_0") options.kv = KvMode::q8_0;
             else if (value == "q4_0") options.kv = KvMode::q4_0;
@@ -123,6 +128,7 @@ Options parse(int argc, char ** argv) {
         throw std::runtime_error("--checkpoint-every requires --dump-logits and a multiple of --batch");
     }
     if (options.mtp && !options.dflash2.empty()) throw std::runtime_error("select either --mtp or --dflash2");
+    if (options.dflash_q8 && options.dflash2.empty()) throw std::runtime_error("--dflash2-type q8_0 requires --dflash2");
     if (options.draft_depth() && (options.draft_depth() > 7 || options.batch <= options.draft_depth() ||
                                   options.kv != KvMode::f16 || options.expert_cache_mib)) {
         throw std::runtime_error("speculative decoding requires 1–7 drafts, a larger batch, FP16 and no expert bank");
@@ -342,26 +348,12 @@ public:
     DflashDecoder(ggml_backend_t gpu, ggml_backend_t cpu, const Geometry & g, const DflashWeights & weights,
                   std::array<MlaState, 5> state, ggml_tensor * embedding, ggml_tensor * output)
         : gpu_(gpu), geometry_(g), weights_(weights), state_(state), embedding_(embedding), output_(output),
-          observe_(gpu, cpu), propose_(gpu, cpu) {}
+          propose_(gpu, cpu) {}
 
-    void observe(size_t count, int64_t start, const ggml_tensor * taps) {
-        if (count != observe_rows_) {
-            auto * ctx = observe_.rebuild();
-            input_taps_ = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, geometry_.embedding_length * state_.size(), count);
-            observe_pos_ = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, count);
-            for (auto * input : {input_taps_, observe_pos_}) {
-                ggml_set_input(input);
-                ggml_backend_sched_set_tensor_backend(observe_.sched.get(), input, gpu_);
-            }
-            build_dflash_observe(ctx, observe_.graph, geometry_, weights_, state_, input_taps_, observe_pos_);
-            observe_.allocate();
-            observe_rows_ = count;
-        }
-        positions_.resize(count);
-        for (size_t i = 0; i < count; ++i) positions_[i] = static_cast<Token>(start + i);
-        ggml_backend_tensor_set(observe_pos_, positions_.data(), 0, count * sizeof(Token));
-        copy_cuda(gpu_, input_taps_, 0, taps, 0, ggml_nbytes(input_taps_));
-        observe_.run();
+    void append_context(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * taps, ggml_tensor * positions) {
+        // Tentative rows are safe to write: advancing position exposes only
+        // the accepted prefix and the next block overwrites its own rows.
+        build_dflash_observe(ctx, graph, geometry_, weights_, state_, taps, positions);
     }
 
     void propose(Token anchor, int64_t start, std::span<Token> drafts) {
@@ -424,13 +416,9 @@ private:
     std::array<MlaState, 5> state_;
     ggml_tensor * embedding_;
     ggml_tensor * output_;
-    Stage observe_, propose_;
+    Stage propose_;
     CausalInputs proposal_inputs_;
-    std::vector<Token> positions_;
-    size_t observe_rows_ = 0;
     int64_t proposal_width_ = 0;
-    ggml_tensor * input_taps_ = nullptr;
-    ggml_tensor * observe_pos_ = nullptr;
     ggml_tensor * picks_ = nullptr;
 };
 
@@ -453,7 +441,7 @@ public:
         }
         ggml_backend_cpu_set_n_threads(cpu_.get(), opts.threads);
         if (!opts.dflash2.empty()) {
-            dflash_model_ = std::make_unique<DflashModel>(opts.dflash2, geometry_, gpu_.get());
+            dflash_model_ = std::make_unique<DflashModel>(opts.dflash2, geometry_, gpu_.get(), opts.dflash_q8);
         }
         load_weights(opts);
         ggml_backend_t backends[]{gpu_.get(), cpu_.get()};
@@ -492,7 +480,7 @@ public:
         if (verify) {
             verify_rows_ = count;
         } else {
-            observe_draft(tokens);
+            if (draft_) draft_->observe(tokens, position_, output_.hidden);
             position_ += count;
         }
         return std::span<const float>(logits_).first(n_logits);
@@ -523,7 +511,7 @@ public:
                       verify_rows_ * out_stride + (verify_rows_ - keep) * state_bytes, state_bytes);
             copy_cuda(gpu_.get(), s.conv, 0, t.convolution, (keep - 1) * conv_bytes, conv_bytes);
         }
-        observe_draft(accepted);
+        if (draft_) draft_->observe(accepted, position_, output_.hidden);
         position_ += keep;
         verify_rows_ = 0;
     }
@@ -537,11 +525,6 @@ public:
     }
 
 private:
-    void observe_draft(std::span<const Token> tokens) {
-        if (draft_) draft_->observe(tokens, position_, output_.hidden);
-        if (dflash_) dflash_->observe(tokens.size(), position_, output_.draft_taps);
-    }
-
     struct GraphShape {
         int64_t batch;
         int64_t kv_used;
@@ -568,6 +551,7 @@ private:
                              inputs_.pos, position_, inputs_.mask, last, shape.want_logits, draft_ != nullptr, dflash_ != nullptr,
                              shape.verify ? std::span<GdnTrace>(trace_) : std::span<GdnTrace>(),
                              shape.cached_experts ? expert_bank_.get() : nullptr, sched);
+        if (dflash_) dflash_->append_context(ctx, graph_, output_.draft_taps, inputs_.pos);
         if (shape.verify) {
             for (const auto & trace : trace_) {
                 // The CPY destinations are views of this output-only leaf.
@@ -666,7 +650,7 @@ private:
         // The mixed-precision flash kernel expands the shared K/V latent once.
         const uint64_t expanded_k = opts.kv == KvMode::f16 ? 0 : capacity_ * g.key_length * sizeof(ggml_fp16_t);
         const uint64_t draft_scratch = opts.draft_depth() ?
-            64 * MiB + (opts.mtp ? dsa : 6ull * g.embedding_length * opts.batch * sizeof(float)) +
+            64 * MiB + (opts.mtp ? dsa : 0) +
                 uint64_t(opts.draft_depth() + 1) * recurrent_state : 0;
         const uint64_t scratch = 256 * MiB + dsa + expanded_k + draft_scratch;
         const uint64_t reserve = uint64_t(opts.reserve_mib) * MiB + scratch + persistent;
@@ -840,6 +824,7 @@ int run(int argc, char ** argv) {
         std::cout << "strata-gigachat4 --model FILE --tokens PROMPT.i32 [--context N] [--batch N] [--gpu N]\n"
                      "                 [--threads N] [--reserve-mib N] [--expert-cache-mib N] [--warmup N]\n"
                      "                 [--length N] [--generate N] [--mtp N | --dflash2 MODEL.safetensors]\n"
+                     "                 [--dflash2-type bf16|q8_0]\n"
                      "                 [--kv f16|q8_0|q4_0] [--kv-rotation off|index|all]\n"
                      "                 [--dump-logits FILE | --dump-logits PREFIX --checkpoint-every N]\n";
         return 0;

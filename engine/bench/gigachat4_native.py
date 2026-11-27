@@ -158,6 +158,7 @@ def run_variant(args, source):
         base_command += ['--mtp', str(args.mtp)]
     if args.dflash2:
         base_command += ['--dflash2', str(args.dflash2.resolve())]
+        base_command += ['--dflash2-type', args.dflash2_type]
 
     root = args.output / source.name
     root.mkdir()
@@ -174,7 +175,8 @@ def run_variant(args, source):
                                                'kv': kv, 'kv_rotation': args.kv_rotation,
                                                'expert_cache_mib_override': args.expert_cache_mib,
                                                'warmup_tokens_override': args.warmup, 'mtp': args.mtp,
-                                               'dflash2': str(args.dflash2.resolve()) if args.dflash2 else None},
+                                               'dflash2': str(args.dflash2.resolve()) if args.dflash2 else None,
+                                               'dflash2_type': args.dflash2_type if args.dflash2 else None},
         'reference_settings': {'logical_batch': archive_int(server, '-b'), 'physical_batch': batch,
                                'threads': threads, 'fit_target_mib': archived_reserve, 'kv': archive['cache_requested'],
                                'mtp': archive.get('mtp', 0)},
@@ -205,11 +207,15 @@ def main():
     spec = parser.add_mutually_exclusive_group()
     spec.add_argument('--mtp', type=int, choices=range(8), default=0, help='native NextN draft depth')
     spec.add_argument('--dflash2', type=Path, help='official GigaChat4 DFlash2 safetensors')
+    parser.add_argument('--dflash2-type', choices=('bf16', 'q8_0'), default='bf16',
+                        help='weight type for the large DFlash2 projections')
     parser.add_argument('--repeats', type=int, help='replay only the first N archived requests per variant')
     models = parser.add_mutually_exclusive_group()
     models.add_argument('--model', type=Path, help='relocated copy of the same archived GGUF (checked by byte size)')
     models.add_argument('--candidate-model', type=Path, help='explicitly compare a different GGUF on the same prompt IDs')
     args = parser.parse_args()
+    if args.dflash2_type != 'bf16' and args.dflash2 is None:
+        parser.error('--dflash2-type q8_0 requires --dflash2')
     if args.repeats is not None and args.repeats < 1:
         parser.error('--repeats must be positive')
     if any(value is not None and value < 0 for value in (args.reserve_mib, args.expert_cache_mib)):

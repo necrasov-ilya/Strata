@@ -32,8 +32,9 @@ struct DflashWeights {
 
 class DflashModel {
 public:
-    // path is the official BF16 model.safetensors file. gpu must outlive the weights.
-    DflashModel(const std::string & path, const Geometry & geometry, ggml_backend_t gpu);
+    // The official BF16 file stays unchanged; compact mode converts large
+    // draft projections on load. The GPU backend must outlive the model.
+    DflashModel(const std::string & path, const Geometry & geometry, ggml_backend_t gpu, bool compact);
     ~DflashModel();
     DflashModel(const DflashModel &) = delete;
     DflashModel & operator=(const DflashModel &) = delete;

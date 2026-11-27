@@ -153,13 +153,6 @@ TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry 
     ExpertBank * expert_bank, ggml_backend_sched * sched) {
     auto * x = ggml_get_rows(ctx, weights.embedding, tokens);
     ggml_tensor * taps = nullptr;
-    const auto retain_taps = [&]() {
-        if (taps) {
-            ggml_set_output(taps);
-            ggml_build_forward_expand(graph, taps);
-        }
-        return taps;
-    };
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto & l = layers[i];
         const auto & w = weights.blocks[i];
@@ -173,7 +166,7 @@ TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry 
         }
         if (!want_logits && !want_hidden && i + 1 == layers.size()) {
             // No later layer consumes this output; only its recurrent/MLA writes are needed.
-            return {nullptr, nullptr, retain_taps()};
+            return {nullptr, nullptr, taps};
         }
         if (out_row && !want_hidden && i + 1 == layers.size()) {
             // State writes for the entire batch have already been attached to the graph.
@@ -203,7 +196,7 @@ TrunkResult build_trunk(ggml_context * ctx, ggml_cgraph * graph, const Geometry 
         ggml_set_output(output);
         ggml_build_forward_expand(graph, output);
     }
-    return {output, want_hidden ? norm : nullptr, retain_taps()};
+    return {output, want_hidden ? norm : nullptr, taps};
 }
 
 } // namespace strata::gigachat4

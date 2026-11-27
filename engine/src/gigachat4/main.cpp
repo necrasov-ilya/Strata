@@ -68,6 +68,7 @@ struct Options {
     int mtp = 0;
     int dflash_limit = 0;
     bool dflash_q8 = false;
+    bool prefill_timing = false;
     KvMode kv = KvMode::f16;
     KvRotation rotation = KvRotation::off;
 
@@ -78,6 +79,10 @@ Options parse(int argc, char ** argv) {
     Options options;
     for (int i = 1; i < argc; ++i) {
         const std::string_view option = argv[i];
+        if (option == "--prefill-timing") {
+            options.prefill_timing = true;
+            continue;
+        }
         if (++i == argc) throw std::runtime_error(std::string(option) + " requires a value");
         const std::string_view value = argv[i];
         auto number = [&] {
@@ -834,7 +839,8 @@ int run(int argc, char ** argv) {
                      "                 [--length N] [--generate N] [--mtp N | --dflash2 MODEL.safetensors]\n"
                      "                 [--dflash2-type bf16|q8_0] [--dflash2-depth N]\n"
                      "                 [--kv f16|q8_0|q4_0] [--kv-rotation off|index|all]\n"
-                     "                 [--dump-logits FILE | --dump-logits PREFIX --checkpoint-every N]\n";
+                     "                 [--dump-logits FILE | --dump-logits PREFIX --checkpoint-every N]\n"
+                     "                 [--prefill-timing]\n";
         return 0;
     }
     const auto options = parse(argc, argv);
@@ -854,6 +860,8 @@ int run(int argc, char ** argv) {
         engine.clear_sequence();
     }
     auto elapsed = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
+    std::vector<double> chunk_s;
+    if (options.prefill_timing) chunk_s.reserve((prompt.size() + options.batch - 1) / options.batch);
     auto start = Clock::now();
     std::span<const float> logits;
     double dump_s = 0;
@@ -863,7 +871,9 @@ int run(int argc, char ** argv) {
         const bool final = end == prompt.size();
         const bool dump = !options.logits.empty() &&
                           (final || (options.checkpoint_every && end % options.checkpoint_every == 0));
+        const auto chunk_start = options.prefill_timing ? Clock::now() : Clock::time_point{};
         logits = engine.evaluate(prompt.subspan(offset, count), dump || (final && options.generate));
+        if (options.prefill_timing) chunk_s.push_back(elapsed(chunk_start));
         offset = end;
         if (!dump) continue;
         const auto dump_start = Clock::now();
@@ -927,6 +937,15 @@ int run(int argc, char ** argv) {
     if (options.generate > 1) std::cerr << " decode_tok_s=" << (options.generate - 1) / decode_s;
     std::cerr << '\n';
     std::cerr << "graph_gpu_mib=" << engine.workspace_mib() << '\n';
+    if (options.prefill_timing) {
+        std::cerr << std::setprecision(8);
+        for (size_t i = 0; i < chunk_s.size(); ++i) {
+            const auto begin = i * options.batch;
+            const auto end = std::min<size_t>(begin + options.batch, prompt.size());
+            std::cerr << "prefill_chunk=" << begin << ' ' << end << ' ' << chunk_s[i] << '\n';
+        }
+        std::cerr << std::setprecision(4);
+    }
     engine.log_expert_bank();
     if (options.draft_depth()) {
         const std::string_view label = options.mtp ? "mtp" : "dflash2";

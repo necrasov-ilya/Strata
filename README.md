@@ -197,6 +197,8 @@ Prefill chunks that do not need logits update the final layer's cache without pr
 
 Replay archived prompts with `python3 engine/bench/gigachat4_native.py NATIVE OUTPUT REFERENCE_VARIANT [REFERENCE_VARIANT ...] --warmup 256`. Prompts and cache precision match the archived run; output IDs, paired speeds, placement logs and sampled VRAM are recorded separately for each seed.
 
+Pass `--prefill-timing` to the native runner to record `prefill_chunk=<start> <end> <seconds>` in stderr after inference. Bounds are zero-based and end-exclusive. Each duration includes graph and input preparation for that batch, but excludes warmup and logit-file writes.
+
 To compare final prompt logits against llama.cpp on the same token IDs:
 
 ```bash
@@ -241,7 +243,16 @@ Mixed20 GGUF, FP16 cache, 256-token microbatches, 1 GiB target headroom. Three p
 
 At 64K Strata offloaded 560 MiB of routed weights. Moving just one expert projection back to CUDA did not improve same-seed prefill (1211 → 1213 tok/s) and reduced decode (98.7 → 89.1); that placement was dropped.
 
-The SM86 indexer patch was also tested at batch 512, with the same weights, FP16 cache, and placement before and after. At 16K the prefill median rose from **2361 to 2497 tok/s** across three matched prompts; all 384 generated IDs and 12 prompt logit rows matched bit-for-bit. On one retrieval prompt each at 32K and 64K, prefill went from **2079 to 2279** and **1280 to 1419 tok/s**; both recovered all three codes with bit-identical outputs and final prompt logits.
+With the SM86 indexer patch and batch 512, the 16K prefill median rose from **2361 to 2497 tok/s** across three matched prompts; all 384 generated IDs and 12 prompt logit rows matched bit-for-bit.
+
+On one retrieval prompt per context (FP16, batch 512), the patch improved both whole-input throughput and the tail. Window percentiles use full, nonoverlapping groups of 4,096 tokens. The last-quarter calculation includes the final batch. Weight placement was identical within each pair.
+
+| Context | Host weights (MiB) | Whole prompt (tok/s) | Window median (tok/s) | Window p10 (tok/s) | Last quarter (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32K | 257 | 2087 → 2263 | 2069 → 2272 | 1864 → 2034 | 1740 → 1960 |
+| 64K | 560 | 1273 → 1408 | 1325 → 1481 | 1045 → 1184 | 1006 → 1153 |
+
+Both pairs recovered all three codes with bit-identical outputs and final prompt logits. With the patch, the last quarter still ran at 67% of first-quarter throughput at 32K and 66% at 64K.
 
 The short FP16 parity checkpoints (256 and 2,304 tokens) matched bit-for-bit when all experts used CUDA. The 16K–64K runs did not produce identical complete greedy continuations across engines. On the separate Russian retrieval fixture, Strata recovered all three codes at 128K, 256K, and 512K:
 

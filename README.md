@@ -165,6 +165,8 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 
 Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
 
+GigaChat4 reference measurements (Linux/CUDA): [`engine/bench/gigachat4_context.py`](engine/bench/gigachat4_context.py) runs the [GigaChat4 llama.cpp build at `0541e50`](https://github.com/ajpqs/test_llama.cpp/commit/0541e50e2fd463b376a3332fd891243aa5ce9c6a) against local GGUFs. It saves the exact prompt and output token IDs, request timings, weight placement, and peak VRAM for matching against another engine. Run it with `--help` for the context and cache settings.
+
 <a id="guides"></a>
 <a id="how-fast-is-it"></a>
 <a id="how-does-it-work"></a>

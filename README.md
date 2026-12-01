@@ -180,6 +180,8 @@ engine/build/gigachat4/strata-gigachat4 --model model.gguf --tokens prompt-205.i
 
 The target reads one little-endian int32 token stream and writes comma-separated greedy output token IDs. It preserves the checkpoint's weight formats. The default cache is FP16; `--kv q8_0` and `--kv q4_0` quantize the shared MLA latent and DSA index. `--kv-rotation index` applies a Hadamard transform to DSA queries/keys; `all` also rotates the MLA cache basis. These are opt-in, not RotorQuant.
 
+Routed GigaChat4 expert matrices may independently use `IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `Q3_K`, `Q4_K` or `Q6_K`. These low-bit types do not change the required formats of the router, shared experts or attention.
+
 On this checkpoint, shared Q8 costs 5,984 bytes per token across the eight MLA layers, excluding recurrent state. Independent Q8 K and Q4 V needs another 2,304 bytes per token because MLA normally aliases V into K. The RTX 3090 experiment used an explicit attention path to read the real Q4 V; it took more memory and delivered 93.7 vs 96.1 decode tok/s on the same 2,304-token prompt (32-token microbatch, one run). The split cache is not exposed by the runner.
 
 The single-stream CUDA runner reuses the scheduled graph inside each 256-row cache tile. The sparse indexer and mask still select the checkpoint's original causal top-k; no attention window is substituted.

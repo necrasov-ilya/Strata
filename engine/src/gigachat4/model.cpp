@@ -1,4 +1,5 @@
 #include "strata/gigachat4/model.hpp"
+#include "strata/quant/types.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -281,16 +282,19 @@ void read_layout(const GgufFile& file, Geometry& g, std::vector<Layer>& layers, 
 }
 
 // GGUF type IDs supported by the native graph. MLA K_B has 128-wide rows,
-// which do not fit the 256-element K and IQ3 blocks.
+// which do not fit the 256-element K and routed IQ blocks.
 enum class Format { F32, Matrix, MlaKey, Routed };
 
 bool allowed_type(uint32_t type, Format format) {
-    constexpr uint32_t f32 = 0, q5_0 = 6, q8_0 = 8, q3_k = 11, q4_k = 12, q6_k = 14, iq3_xxs = 18;
+    using enum quant::Type;
+    const auto kind = static_cast<quant::Type>(type);
     switch (format) {
-        case Format::F32:        return type == f32;
-        case Format::Matrix:     return type == q4_k || type == q6_k;
-        case Format::MlaKey:     return type == q5_0 || type == q8_0;
-        case Format::Routed:     return type == iq3_xxs || type == q3_k || type == q4_k || type == q6_k;
+        case Format::F32:    return kind == F32;
+        case Format::Matrix: return kind == Q4_K || kind == Q6_K;
+        case Format::MlaKey: return kind == Q5_0 || kind == Q8_0;
+        case Format::Routed:
+            return kind == IQ1_S || kind == IQ2_XXS || kind == IQ2_XS || kind == IQ2_S ||
+                   kind == IQ3_XXS || kind == Q3_K || kind == Q4_K || kind == Q6_K;
     }
     return false;
 }

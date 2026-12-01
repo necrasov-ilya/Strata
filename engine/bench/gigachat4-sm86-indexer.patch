@@ -4,16 +4,16 @@
      const int device = ggml_cuda_get_device();
      const int cc     = ggml_cuda_info().devices[device].cc;
  
-+    if (cc == 860 && n_embd == 128 && n_head == 64 && n_batch >= 128 && k->type == GGML_TYPE_F16) {
++    if (cc == 860 && n_embd == 128 && n_head == 64 && n_batch >= 128 &&
++        (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0)) {
 +        // Four 16-key MMA tiles keep all four warps busy without changing a score's accumulation.
-+        constexpr int keys = 64;
-+        constexpr int warps = 4;
-+        const dim3 block(32, warps);
-+        const dim3 grid((n_kv + keys - 1) / keys, n_batch, n_stream);
-+        lightning_indexer_kernel_mma<warps, keys, 128, 64, GGML_TYPE_F16><<<grid, block, 0, ctx.stream()>>>(
-+            q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,
-+            nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3,
-+            nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
++        constexpr int K_VECS_PER_BLOCK = 64;
++        constexpr int WARPS_PER_BLOCK = 4;
++        const dim3 block(32, WARPS_PER_BLOCK);
++        const dim3 grid((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK, n_batch, n_stream);
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 64, k, GGML_TYPE_F16)
++        LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_mma, 128, 64, k, GGML_TYPE_Q8_0)
++        GGML_ABORT("unreachable");
 +        return;
 +    }
 +

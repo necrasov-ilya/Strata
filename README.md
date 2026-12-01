@@ -186,12 +186,14 @@ On this checkpoint, shared Q8 costs 5,984 bytes per token across the eight MLA l
 
 The single-stream CUDA runner reuses the scheduled graph inside each 256-row cache tile. The sparse indexer and mask still select the checkpoint's original causal top-k; no attention window is substituted.
 
-On RTX 3090, apply the [SM86 indexer patch](engine/bench/gigachat4-sm86-indexer.patch) to a separate copy of the pinned llama.cpp checkout and rebuild its `ggml-cuda` target. Point Strata at that build's libraries. The FP16 indexer handles 64 instead of 32 keys per block for prefill batches of at least 128; each score's arithmetic is unchanged.
+On RTX 3090, apply the [SM86 indexer patch](engine/bench/gigachat4-sm86-indexer.patch) to a separate copy of the pinned llama.cpp checkout and rebuild its `ggml-cuda` target. Point Strata at that build's libraries. The FP16 and Q8_0 indexers handle 64 instead of 32 keys per block for prefill batches of at least 128. Single-token decode and the cache format are unchanged.
 
 ```bash
 patch -d "$LLAMA_DIR" -p1 < engine/bench/gigachat4-sm86-indexer.patch
 cmake --build "$LLAMA_BUILD" --target ggml-cuda
 ```
+
+On Mixed20 with Q8_0 caches and 512-token batches, the patched and control backends produced bit-identical logits at all 24 checkpoints and the same 128 generated IDs across the 32K and 64K Russian retrieval prompts. Both recovered all three codes in each prompt.
 
 Prefill chunks that do not need logits update the final layer's cache without projecting a vocabulary row. Untied input embeddings stay memory-mapped on the CPU when GPU room is needed for routed experts.
 
